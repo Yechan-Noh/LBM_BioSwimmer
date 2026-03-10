@@ -1,5 +1,5 @@
 /*
- * fish_io.h — Output: VTK fields, console progress, CSV logging.
+ * fish_io.h — Output: VTK fields, console progress, data dump (.txt).
  *
  * Requires: fish_geometry.h (Pose, AABB) and fish_engine.h (FTVol).
  */
@@ -66,14 +66,13 @@ static void writeOutput(SuperLattice<T,DESCRIPTOR>& sL,
   static SuperLatticePhysVelocity3D<T,DESCRIPTOR>         vel(sL, conv);
   static SuperLatticePhysPressure3D<T,DESCRIPTOR>         pre(sL, conv);
   static SuperLatticePhysExternalPorosity3D<T,DESCRIPTOR> por(sL, conv);
-  static SuperLatticeExternalScalarField3D<T,DESCRIPTOR,VELOCITY_DENOMINATOR> den(sL);
   static std::list<int> mats = {1};
   static SuperLatticePhysVorticityFD3D<T,DESCRIPTOR> vort(sg, sL, mats, conv);
   static SuperLatticePorMaskedF3D<T,DESCRIPTOR> velM(vel, sL);
   static SuperLatticePorMaskedF3D<T,DESCRIPTOR> vortM(vort, sL);
   if (first) {
     vtk.addFunctor(velM); vtk.addFunctor(pre);
-    vtk.addFunctor(por); vtk.addFunctor(den); vtk.addFunctor(vortM);
+    vtk.addFunctor(por); vtk.addFunctor(vortM);
     SuperLatticeCuboid3D<T,DESCRIPTOR> cub(sL);
     SuperLatticeRank3D<T,DESCRIPTOR>   rnk(sL);
     vtk.write(cub); vtk.write(rnk); vtk.createMasterFile();
@@ -115,57 +114,69 @@ static void writeOutput(SuperLattice<T,DESCRIPTOR>& sL,
 }
 
 // ============================================================================
-// CSV writers
+// High-frequency data dump (force, torque, pose, flow stats)
 // ============================================================================
-static void writeForceTorqueCSV(const FTVol& ftv, T physTime) {
+static void writeDumpTxt(const FTVol& ftv, const Pose& P, T physTime,
+                         T maxCFL, T avgRho)
+{
   if (!singleton::mpi().isMainProcessor()) return;
-  static std::ofstream csv;
+  static std::ofstream dump;
   static bool opened = false;
   if (!opened) {
-    csv.open("./tmp/porous_force_torque.csv", std::ios::out|std::ios::trunc);
-    if (!csv.is_open()) csv.open("porous_force_torque.csv", std::ios::out|std::ios::trunc);
-    if (csv) {
-      csv << std::setprecision(16)
-          << "t[s],Fx[N],Fy[N],Fz[N],Tx[Nm],Ty[Nm],Tz[Nm],"
-          << "Ux_fluid[m/s],Uy_fluid[m/s],Uz_fluid[m/s],"
-          << "Ux_skel[m/s],Uy_skel[m/s],Uz_skel[m/s],"
-          << "Vsolid[m^3],m[kg]\n";
+    dump.open("./tmp/fish_dump.txt", std::ios::out|std::ios::trunc);
+    if (!dump.is_open()) dump.open("fish_dump.txt", std::ios::out|std::ios::trunc);
+    if (dump) {
+      // Metadata block: simulation configuration for reproducibility
+      auto bcName = [](BC b) -> const char* {
+        switch(b) {
+          case BC::WALL:     return "WALL";
+          case BC::PRESSURE: return "PRESSURE";
+          case BC::PERIODIC: return "PERIODIC";
+          case BC::VELOCITY: return "VELOCITY";
+        }
+        return "?";
+      };
+      dump << "# fish_swimmer_6dof — simulation dump\n"
+           << "# domain: " << lengthX << " x " << lengthY << " x " << lengthZ << " m\n"
+           << "# BC: X-=" << bcName(bcFace[0]) << " X+=" << bcName(bcFace[1])
+           <<    " Y-=" << bcName(bcFace[2]) << " Y+=" << bcName(bcFace[3])
+           <<    " Z-=" << bcName(bcFace[4]) << " Z+=" << bcName(bcFace[5]) << "\n"
+           << "# fishLenZ=" << fishLenZ << " naca_tc=" << naca_tc
+           <<   " A0=" << fishAmp0 << " fHz=" << fishHz
+           <<   " lambda=" << fishLambda << "\n"
+           << "# motionStartTime=" << motionStartTime
+           <<   " rampDuration=" << rampDuration
+           <<   " smagoConst=" << smagoConst << "\n"
+           << "# phiSolid=" << phiSolid
+           <<   " bodyDensity=" << bodyDensity << "\n";
+      dump << std::setprecision(16)
+           << "t[s]\t"
+           << "Fx[N]\tFy[N]\tFz[N]\t"
+           << "Tx[Nm]\tTy[Nm]\tTz[Nm]\t"
+           << "Xx[m]\tXy[m]\tXz[m]\t"
+           << "Ux[m/s]\tUy[m/s]\tUz[m/s]\t"
+           << "ang_x[rad]\tang_y[rad]\tang_z[rad]\t"
+           << "omx[rad/s]\tomy[rad/s]\tomz[rad/s]\t"
+           << "Ux_fluid[m/s]\tUy_fluid[m/s]\tUz_fluid[m/s]\t"
+           << "Ux_skel[m/s]\tUy_skel[m/s]\tUz_skel[m/s]\t"
+           << "Vsolid[m^3]\tm[kg]\t"
+           << "maxCFL\tavgRho\n";
       opened = true;
     }
   }
-  if (csv) {
-    csv << std::setprecision(16) << std::max(physTime, T(0))
-        << "," << ftv.F[0] << "," << ftv.F[1] << "," << ftv.F[2]
-        << "," << ftv.Torque[0] << "," << ftv.Torque[1] << "," << ftv.Torque[2]
-        << "," << ftv.Uavg[0] << "," << ftv.Uavg[1] << "," << ftv.Uavg[2]
-        << "," << ftv.UavgSkel[0] << "," << ftv.UavgSkel[1] << "," << ftv.UavgSkel[2]
-        << "," << ftv.vol << "," << ftv.m << "\n";
-    csv.flush();
-  }
-}
-
-static void writePoseCSV(const Pose& P, T physTime) {
-  if (!singleton::mpi().isMainProcessor()) return;
-  static std::ofstream pcsv;
-  static bool pOpened = false;
-  if (!pOpened) {
-    pcsv.open("./tmp/pose_6dof.csv", std::ios::out|std::ios::trunc);
-    if (!pcsv.is_open()) pcsv.open("pose_6dof.csv", std::ios::out|std::ios::trunc);
-    if (pcsv) {
-      pcsv << std::setprecision(16)
-           << "t[s],Xx[m],Xy[m],Xz[m],Ux[m/s],Uy[m/s],Uz[m/s],"
-           << "ang_x[rad],ang_y[rad],ang_z[rad],"
-           << "omx[rad/s],omy[rad/s],omz[rad/s]\n";
-      pOpened = true;
-    }
-  }
-  if (pcsv) {
-    pcsv << std::setprecision(16) << physTime
-         << "," << P.X[0] << "," << P.X[1] << "," << P.X[2]
-         << "," << P.U[0] << "," << P.U[1] << "," << P.U[2]
-         << "," << P.angle[0] << "," << P.angle[1] << "," << P.angle[2]
-         << "," << P.omega[0] << "," << P.omega[1] << "," << P.omega[2]
+  if (dump) {
+    dump << std::setprecision(16) << std::max(physTime, T(0))
+         << "\t" << ftv.F[0] << "\t" << ftv.F[1] << "\t" << ftv.F[2]
+         << "\t" << ftv.Torque[0] << "\t" << ftv.Torque[1] << "\t" << ftv.Torque[2]
+         << "\t" << P.X[0] << "\t" << P.X[1] << "\t" << P.X[2]
+         << "\t" << P.U[0] << "\t" << P.U[1] << "\t" << P.U[2]
+         << "\t" << P.angle[0] << "\t" << P.angle[1] << "\t" << P.angle[2]
+         << "\t" << P.omega[0] << "\t" << P.omega[1] << "\t" << P.omega[2]
+         << "\t" << ftv.Uavg[0] << "\t" << ftv.Uavg[1] << "\t" << ftv.Uavg[2]
+         << "\t" << ftv.UavgSkel[0] << "\t" << ftv.UavgSkel[1] << "\t" << ftv.UavgSkel[2]
+         << "\t" << ftv.vol << "\t" << ftv.m
+         << "\t" << maxCFL << "\t" << avgRho
          << "\n";
-    pcsv.flush();
+    dump.flush();
   }
 }
