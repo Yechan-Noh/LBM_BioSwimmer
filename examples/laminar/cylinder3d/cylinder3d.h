@@ -1,386 +1,474 @@
-/*  Lattice Boltzmann sample, written in C++, using the OpenLB
- *  library
+/*  undulatingPlate3d.cpp
  *
- *  Copyright (C) 2011-2013 Mathias J. Krause, Thomas Henn, Tim Dornieden
- *  E-mail contact: info@openlb.net
- *  The most recent release of OpenLB can be downloaded at
- *  <http://www.openlb.net/>
- *
- *  This program is free software; you can redistribute it and/or
- *  modify it under the terms of the GNU General Public License
- *  as published by the Free Software Foundation; either version 2
- *  of the License, or (at your option) any later version.
- *
- *  This program is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU General Public License for more details.
- *
- *  You should have received a copy of the GNU General Public
- *  License along with this program; if not, write to the Free
- *  Software Foundation, Inc., 51 Franklin Street, Fifth Floor,
- *  Boston, MA  02110-1301, USA.
+ *  Deforming thin plate with prescribed sinusoid using HLBM two-way coupling.
+ *  Non-periodic Z with Velocity-Inlet (mat=3) and Pressure-Outlet (mat=4).
+ *  - Create particles once; update kinematics in-place each step.
+ *  - Use correct <GROUP,FIELD> getField/setField (OpenLB 1.8 style).
+ *  - Store orientation & angular velocity in radians.
+ *  - No physical z-extent overlap between slices (standard centers).
  */
 
-#ifndef CYLINDER_3D_H
-#define CYLINDER_3D_H
-
 #include <olb.h>
+#include <cmath>
+#include <vector>
+#include <algorithm>
 
 using namespace olb;
 using namespace olb::descriptors;
 using namespace olb::graphics;
+using namespace olb::util;
+using namespace olb::particles;
+using namespace olb::particles::dynamics;
 
 using T = FLOATING_POINT_TYPE;
-using DESCRIPTOR = D3Q19<>;
 
-#define BOUZIDI
+// -------------------- Lattice / particle descriptors -------------------------
+using DESCRIPTOR = PorousParticleD3Q19Descriptor;
 
-// Parameters for the simulation setup
-const T Re = 20.;       // Reynolds number
-const T maxPhysT = 16.; // max. simulation time in s, SI unit
+#ifdef PARALLEL_MODE_MPI
+using PARTICLETYPE = ResolvedDecomposedParticle3D;
+#else
+using PARTICLETYPE = ResolvedParticle3D;
+#endif
 
-// Stores data from stl file in geometry in form of material numbers
-void prepareGeometry( IndicatorF3D<T>& indicator,
-                      STLreader<T>& stlReader, SuperGeometry<T,3>& superGeometry,
-                      T dx)
+#define WriteVTK
+
+// -------------------- Discretization / time settings -------------------------
+int res = 30;                         // cells along charPhysLength (lengthX)
+T const charLatticeVelocity = 0.005;  // keep Mach small
+T const maxPhysT = 0.2;               // [s] total simulation time
+T const iTwrite  = 0.002;             // [s] output interval
+
+// -------------------- Domain (meters) ----------------------------------------
+T const lengthX = 0.01;
+T const lengthY = 0.01;
+T const lengthZ = 0.02;
+
+// -------------------- Fluid properties (physical units) ----------------------
+T const physDensity   = 1000.;   // [kg/m^3]
+T const physViscosity = 1e-5;    // [m^2/s] kinematic ν
+
+// -------------------- Characteristic scales ----------------------------------
+T const charPhysLength   = lengthX;
+T const charPhysVelocity = 0.15;
+
+// -------------------- Plate (resolved particle) ------------------------------
+T const plateDensity     = 1000.;    // [kg/m^3]
+T const plateLenX        = 0.002;    // [m] span in x
+T const plateLenY        = 0.0005;   // [m] thickness in y
+T const plateLenZ        = 0.004;    // [m] length along z
+
+Vector<T,3> plateCenter = { lengthX*T(0.5), lengthY*T(0.5), lengthZ*T(0.25) };
+
+// -------------------- Prescribed undulation ----------------------------------
+T const waveAmpY   = 0.001;
+T const waveLambda = plateLenZ;
+T const waveK      = 2.0 / waveLambda;
+T const freqHz     = 32.00;
+T const phi0       = 0.0;
+int const Nslice   = 24;
+
+// -------------------- Slice precompute ---------------------------------------
+struct SliceGeom {
+  T z;      // slice center along z
+  T Ax;     // amplitude envelope at this slice
+  T dA_dz;  // derivative of envelope wrt z
+};
+
+std::vector<SliceGeom> precomputeSlices() {
+  std::vector<SliceGeom> s(Nslice);
+
+  const T L      = plateLenZ;
+  const T zMin   = plateCenter[2] - T(0.5)*L;
+  const T segLen = L / T(Nslice);
+
+  const T c1 = -T(0.825), c2 = T(1.625);
+
+  for (int i=0; i<Nslice; ++i) {
+    const T z = zMin + (T(i) + T(0.5)) * segLen;
+    T x = (z - zMin) / L;  if (x<0) x=0; else if (x>1) x=1;
+
+    const T Ax    = T(1) + c1*(x - T(1)) + c2*(x*x - T(1));
+    const T dA_dz = (c1 + T(2)*c2*x) / L;
+
+    s[i] = { z, Ax, dA_dz };
+  }
+  return s;
+}
+
+// -------------------- Update one slice (SI units / radians) ------------------
+void updateSlice(int iSlice, T tPhys, Particle<T, PARTICLETYPE>& p,
+                 const std::vector<SliceGeom>& geom) {
+  const T z     = geom[iSlice].z;
+  const T Ax    = geom[iSlice].Ax;
+  const T dA_dz = geom[iSlice].dA_dz;
+
+  const T phase = T(2.0*M_PI) * (z / waveLambda - freqHz * tPhys) + phi0;
+  const T s = std::sin(phase);
+  const T c = std::cos(phase);
+
+  const T yc   = plateCenter[1] + waveAmpY * Ax * s;
+  const T dYdz = waveAmpY * dA_dz * s + waveAmpY * Ax * c * (T(2.0*M_PI) / waveLambda);
+
+  Vector<T,3> pos = p.template getField<GENERAL, POSITION>();
+  pos[1] = yc;
+  p.template setField<GENERAL, POSITION>(pos);
+
+  Vector<T,3> ori = p.template getField<SURFACE, ANGLE>();
+  ori[0] = std::atan(dYdz);     // radians
+  ori[1] = T(0);
+  ori[2] = T(0);
+  p.template setField<SURFACE, ANGLE>(ori);
+
+  const T twoPiF   = T(2.0*M_PI) * freqHz;
+  const T dYdt     = - twoPiF * waveAmpY * Ax * c;
+  const T ddYdz_dt = - twoPiF * waveAmpY * ( dA_dz * c - Ax * s * (T(2.0*M_PI) / waveLambda) );
+  const T rollDot  = ddYdz_dt / ( T(1) + dYdz * dYdz ); // rad/s
+
+  Vector<T,3> vLin = p.template getField<MOBILITY, VELOCITY>();
+  vLin[0] = T(0); vLin[1] = dYdt; vLin[2] = T(0);
+  p.template setField<MOBILITY, VELOCITY>(vLin);
+
+  Vector<T,3> vAng = p.template getField<MOBILITY, ANG_VELOCITY>();
+  vAng[0] = rollDot;  vAng[1] = T(0);  vAng[2] = T(0);
+  p.template setField<MOBILITY, ANG_VELOCITY>(vAng);
+}
+
+#ifdef PARALLEL_MODE_MPI
+struct ParallelSliceUpdater {
+  T tPhys;
+  const std::vector<SliceGeom>& geom;
+  T zMin, segLen;
+
+  ParallelSliceUpdater(T t, const std::vector<SliceGeom>& g)
+    : tPhys(t), geom(g),
+      zMin(plateCenter[2] - T(0.5)*plateLenZ),
+      segLen(plateLenZ / T(Nslice)) {}
+
+  void operator()(Particle<T, PARTICLETYPE>& p,
+                  ParticleSystem<T, PARTICLETYPE>& /*ps*/, int /*globiC*/) const {
+    const T z = p.template getField<GENERAL, POSITION>()[2];
+    int i = static_cast<int>(std::llround((z - zMin) / segLen - 0.5));
+    if (i < 0)         i = 0;
+    if (i >= Nslice)   i = Nslice - 1;
+    updateSlice(i, tPhys, p, geom);
+  }
+};
+#endif
+
+// -------------------- Geometry: Y walls (2), Z inlet(3)/outlet(4), bulk(1) ---
+void prepareGeometry(UnitConverter<T,DESCRIPTOR> const& converter,
+                     SuperGeometry<T,3>& superGeometry)
 {
-  OstreamManager clout( std::cout,"prepareGeometry" );
+  OstreamManager clout(std::cout, "prepareGeometry");
   clout << "Prepare Geometry ..." << std::endl;
 
-  superGeometry.rename( 0,2,indicator );
-  superGeometry.rename( 2,1,stlReader );
+  const T dx = converter.getPhysDeltaX();
+
+  // Start: everything as boundary material 2
+  superGeometry.rename(0, 2);
+
+  // Bulk fluid (material 1): full X,Z, but trimmed in Y by dx (keeps ±Y as walls=2)
+  Vector<T,3> fluidExtend = { lengthX, lengthY - 2*dx, lengthZ };
+  Vector<T,3> fluidOrigin = { 0,       dx,             0        };
+  IndicatorCuboid3D<T> fluid(fluidExtend, fluidOrigin);
+  superGeometry.rename(2, 1, fluid);   // 1 = fluid interior
+
+  // Inlet (material 3): thin slab at z~0, same X, trimmed Y as fluid
+  Vector<T,3> inExt = { lengthX, lengthY - 2*dx, 2*dx };
+  Vector<T,3> inOrg = { 0,       dx,              0   };
+  IndicatorCuboid3D<T> inflow(inExt, inOrg);
+  superGeometry.rename(1, 3, inflow);
+
+  // Outlet (material 4): thin slab at z~lengthZ-2*dx .. lengthZ
+  Vector<T,3> outExt = { lengthX, lengthY - 2*dx, 2*dx };
+  Vector<T,3> outOrg = { 0,       dx,             lengthZ - 2*dx };
+  IndicatorCuboid3D<T> outflow(outExt, outOrg);
+  superGeometry.rename(1, 4, outflow);
+
+  // Clean / diagnostics
   superGeometry.clean();
-
-  Vector<T,3> origin = superGeometry.getStatistics().getMinPhysR( 2 );
-  origin[1] += dx/2.;
-  origin[2] += dx/2.;
-
-  Vector<T,3> extend = superGeometry.getStatistics().getMaxPhysR( 2 );
-  extend[1] = extend[1]-origin[1]-dx/2.;
-  extend[2] = extend[2]-origin[2]-dx/2.;
-
-  // Set material number for inflow
-  origin[0] = superGeometry.getStatistics().getMinPhysR( 2 )[0]-dx;
-  extend[0] = 2*dx;
-  IndicatorCuboid3D<T> inflow( extend,origin );
-  superGeometry.rename( 2,3,inflow );
-
-  // Set material number for outflow
-  origin[0] = superGeometry.getStatistics().getMaxPhysR( 2 )[0]-dx;
-  extend[0] = 2*dx;
-  IndicatorCuboid3D<T> outflow( extend,origin );
-  superGeometry.rename( 2,4,outflow );
-
-  // Set material number for cylinder
-  origin[0] = superGeometry.getStatistics().getMinPhysR( 2 )[0]+dx;
-  extend[0] = ( superGeometry.getStatistics().getMaxPhysR( 2 )[0]-superGeometry.getStatistics().getMinPhysR( 2 )[0] )/2.;
-  std::shared_ptr<IndicatorF3D<T>> cylinder = std::make_shared<IndicatorCuboid3D<T>>( extend, origin );
-  superGeometry.rename( 2,5, cylinder );
-
-  // Removes all not needed boundary voxels outside the surface
-  superGeometry.clean();
+  superGeometry.innerClean();
   superGeometry.checkForErrors();
-
-  superGeometry.print();
-
+  superGeometry.getStatistics().print();
   clout << "Prepare Geometry ... OK" << std::endl;
 }
 
-// Set up the geometry of the simulation
-void prepareLattice( SuperLattice<T,DESCRIPTOR>& sLattice,
-                     STLreader<T>& stlReader,
-                     SuperGeometry<T,3>& superGeometry )
+// -------------------- Lattice: BGK+porosity, Y bounce-back, in/out BCs -------
+void prepareLattice(SuperLattice<T, DESCRIPTOR>& sLattice,
+                    UnitConverter<T,DESCRIPTOR> const& converter,
+                    SuperGeometry<T,3>& superGeometry)
 {
-  OstreamManager clout( std::cout,"prepareLattice" );
+  OstreamManager clout(std::cout, "prepareLattice");
   clout << "Prepare Lattice ..." << std::endl;
 
-  const T omega = sLattice.getUnitConverter().getLatticeRelaxationFrequency();
+  const T omega = converter.getLatticeRelaxationFrequency();
 
-  // Material=1 -->bulk dynamics
-  auto bulkIndicator = superGeometry.getMaterialIndicator({1});
-  sLattice.defineDynamics<BGKdynamics>(bulkIndicator);
+  // Bulk dynamics
+  sLattice.defineDynamics<PorousParticleBGKdynamics>(superGeometry, 1);
 
-  // Material=2 -->bounce back
+  // Walls (±Y): no-slip
   boundary::set<boundary::BounceBack>(sLattice, superGeometry, 2);
 
-  // Setting of the boundary conditions
+  // Inlet/Outlet BCs (old API like your cylinder3d)
+  boundary::set<boundary::InterpolatedVelocity>(sLattice, superGeometry, 3); // inlet
+  boundary::set<boundary::InterpolatedPressure>(sLattice, superGeometry, 4); // outlet
 
-  // if local boundary conditions are chosen
-  //boundary::set<boundary::LocalVelocity>(sLattice, superGeometry, 3);
-  //boundary::set<boundary::LocalPressure>(sLattice, superGeometry, 4);
+  // HLBM communication (porosity & velocity fraction)
+  auto& communicator = sLattice.getCommunicator(stage::PostPostProcess());
+  communicator.requestFields<POROSITY, VELOCITY_NUMERATOR, VELOCITY_DENOMINATOR>();
+  communicator.requestOverlap(sLattice.getOverlap());
+  communicator.exchangeRequests();
 
-  //if interpolated boundary conditions are chosen
-  boundary::set<boundary::InterpolatedVelocity>(sLattice, superGeometry, 3);
-  boundary::set<boundary::InterpolatedPressure>(sLattice, superGeometry, 4);
-
-  // Material=5 -->bouzidi / bounce back
-  #ifdef BOUZIDI
-  setBouzidiBoundary<T,DESCRIPTOR>(sLattice, superGeometry, 5, stlReader);
-  #else
-  boundary::set<boundary::BounceBack>(sLattice, superGeometry, 5);
-  #endif
+  // A small halo after collide is helpful for robust BC exchanges
+  auto& postCollideComm = sLattice.getCommunicator(stage::PostCollide());
+  postCollideComm.requestOverlap(1);
+  postCollideComm.exchangeRequests();
 
   // Initial conditions
-  AnalyticalConst3D<T,T> rhoF( 1 );
-  Vector<T,3> velocityV;
-  AnalyticalConst3D<T,T> uF(velocityV);
+  AnalyticalConst3D<T,T> rho0(1.);
+  AnalyticalConst3D<T,T> uZero(0.,0.,0.);
 
-  // Initialize all values of distribution functions to their local equilibrium
-  sLattice.defineRhoU( bulkIndicator, rhoF, uF );
-  sLattice.iniEquilibrium( bulkIndicator, rhoF, uF );
+  // init bulk and walls/inlet/outlet to rest (rho=1, u=0)
+  sLattice.defineRhoU(superGeometry.getMaterialIndicator({1,2,3,4}), rho0, uZero);
+  sLattice.iniEquilibrium(superGeometry.getMaterialIndicator({1,2,3,4}), rho0, uZero);
 
+  // Set relaxation
   sLattice.setParameter<descriptors::OMEGA>(omega);
-
-  // Make the lattice ready for simulation
   sLattice.initialize();
 
   clout << "Prepare Lattice ... OK" << std::endl;
 }
 
-// Generates a slowly increasing inflow for the first iTMaxStart timesteps
-void setBoundaryValues( SuperLattice<T, DESCRIPTOR>& sLattice,
-                        std::size_t iT,
-                        SuperGeometry<T,3>& superGeometry )
+// -------------------- Inlet ramp & outlet rho --------------------------------
+void setBoundaryValues(SuperLattice<T, DESCRIPTOR>& sLattice,
+                       UnitConverter<T,DESCRIPTOR> const& converter,
+                       std::size_t iT,
+                       SuperGeometry<T,3>& superGeometry)
 {
-  const UnitConverter<T,DESCRIPTOR>& converter = sLattice.getUnitConverter();
-  OstreamManager clout( std::cout,"setBoundaryValues" );
+  // Ramp length and update cadence (like cylinder3d)
+  const std::size_t iTmaxStart = converter.getLatticeTime(maxPhysT * 0.40);
+  const std::size_t iTupdate   = 30;
 
-  // No of time steps for smooth start-up
-  std::size_t iTmaxStart = converter.getLatticeTime( maxPhysT*0.4 );
-  std::size_t iTupdate = 30;
+  if (iT % iTupdate == 0 && iT <= iTmaxStart) {
+    // Smooth polynomial ramp from 0 -> 1
+    PolynomialStartScale<T,int> startScale((int)iTmaxStart, T(1));
+    int itv[1] = { (int)iT };
+    T   frac[1] = { T(0) };
+    startScale(frac, itv);
 
-  if ( iT%iTupdate == 0 && iT <= iTmaxStart ) {
-    // Smooth start curve, sinus
-    // SinusStartScale<T,int> StartScale(iTmaxStart, T(1));
+    // Target inlet lattice velocity along +Z
+    const T uTarget = converter.getCharLatticeVelocity(); // modest, stable
+    std::vector<T> uIn(3, T());
+    uIn[2] = frac[0] * uTarget;
 
-    // Smooth start curve, polynomial
-    PolynomialStartScale<T,int> StartScale( iTmaxStart, T( 1 ) );
+    // Apply on material 3
+    AnalyticalConst3D<T,T> uInlet(uIn);
+    sLattice.defineU(superGeometry, 3, uInlet);
 
-    // Creates and sets the Poiseuille inflow profile using functors
-    int iTvec[1] = {(int) iT};
-    T frac[1] = {};
-    StartScale( frac,iTvec );
-    std::vector<T> maxVelocity( 3,0 );
-    maxVelocity[0] = 2.25*frac[0]*converter.getCharLatticeVelocity();
+    // Outlet pressure (rho=1) stays constant
+    AnalyticalConst3D<T,T> rhoOut(1.);
+    sLattice.defineRho(superGeometry, 4, rhoOut);
 
-    T distance2Wall = converter.getPhysDeltaX()/2.;
-    RectanglePoiseuille3D<T> poiseuilleU( superGeometry, 3, maxVelocity, distance2Wall, distance2Wall, distance2Wall );
-    sLattice.defineU( superGeometry, 3, poiseuilleU );
-
-    clout << "step=" << iT << "; maxVel=" << maxVelocity[0] << std::endl;
-
-    sLattice.setProcessingContext<Array<momenta::FixedVelocityMomentumGeneric::VELOCITY>>(
-      ProcessingContext::Simulation);
+    // Mark we set velocities this step (OpenLB processing context hint)
+    sLattice.setProcessingContext<
+      Array<momenta::FixedVelocityMomentumGeneric::VELOCITY>>(ProcessingContext::Simulation);
   }
 }
 
-// Computes the pressure drop between the voxels before and after the cylinder
-T getResults( SuperLattice<T, DESCRIPTOR>& sLattice,
-              std::size_t iT,
-              SuperGeometry<T,3>& superGeometry, util::Timer<T>& timer,
-              STLreader<T>& stlReader,
-              Gnuplot<T>& gplot,
-              bool eoc )
+// -------------------- Output --------------------------------------------------
+void getResults(SuperLattice<T, DESCRIPTOR>& sLattice,
+                UnitConverter<T,DESCRIPTOR> const& converter, std::size_t iT,
+                SuperGeometry<T,3>& superGeometry, Timer<T>& timer,
+                XParticleSystem<T, PARTICLETYPE>& xParticleSystem )
 {
-  const UnitConverter<T,DESCRIPTOR>& converter = sLattice.getUnitConverter();
-  OstreamManager clout( std::cout,"getResults" );
+#ifdef WriteVTK
+  static SuperVTMwriter3D<T> vtkWriter("undulating_plate");
+  static bool first = true;
 
-  SuperLatticePhysVelocity3D<T, DESCRIPTOR> velocity( sLattice, converter );
-  SuperLatticePhysPressure3D<T, DESCRIPTOR> pressure( sLattice, converter );
-  SuperLatticeYplus3D<T, DESCRIPTOR> yPlus( sLattice, converter, superGeometry, stlReader, 5 );
-  SuperLatticeRefinementMetricKnudsen3D<T, DESCRIPTOR> quality( sLattice, converter );
-  SuperRoundingF3D<T, T> roundedQuality ( quality, RoundingMode::NearestInteger );
-  SuperDiscretizationF3D<T> discretization ( roundedQuality, 0., 2. );
+  static SuperLatticePhysVelocity3D<T, DESCRIPTOR>         velocity(sLattice, converter);
+  static SuperLatticePhysPressure3D<T, DESCRIPTOR>         pressure(sLattice, converter);
+  static SuperLatticePhysExternalPorosity3D<T, DESCRIPTOR> extPor(sLattice, converter);
 
-  const std::size_t vtkIter  = converter.getLatticeTime( .3 );
-  const std::size_t statIter = converter.getLatticeTime( .1 );
-
-  T dragCoefficient = 0.;
-
-  if (!eoc) {
-    SuperVTMwriter3D<T> vtmWriter( "cylinder3d" );
-    vtmWriter.addFunctor( quality );
-    vtmWriter.addFunctor( velocity );
-    vtmWriter.addFunctor( pressure );
-    vtmWriter.addFunctor( yPlus );
-    if ( iT==0 ) {
-        // Writes the geometry, cuboid no. and rank no. as vti file for visualization
-        SuperLatticeCuboid3D<T, DESCRIPTOR> cuboid( sLattice );
-        SuperLatticeRank3D<T, DESCRIPTOR> rank( sLattice );
-        vtmWriter.write( cuboid );
-        vtmWriter.write( rank );
-
-        vtmWriter.createMasterFile();
-    }
-
-    // Writes the vtk files
-    if (iT%vtkIter == 0) {
-        vtmWriter.write(iT);
-
-        {
-        SuperEuklidNorm3D<T> normVel( velocity );
-        BlockReduction3D2D<T> planeReduction( normVel, Vector<T,3>({0, 0, 1}) );
-        // write output as JPEG
-        heatmap::write(planeReduction, iT);
-        }
-
-        {
-        BlockReduction3D2D<T> planeReduction( discretization, Vector<T,3>({0, 0, 1}) );
-        heatmap::plotParam<T> jpeg_scale;
-        jpeg_scale.colour = "blackbody";
-        jpeg_scale.name = "quality";
-        heatmap::write( planeReduction, iT, jpeg_scale );
-        }
-    }
+  if (first) {
+    vtkWriter.addFunctor(velocity);
+    vtkWriter.addFunctor(pressure);
+    vtkWriter.addFunctor(extPor);
+    SuperLatticeCuboid3D<T, DESCRIPTOR> cuboid(sLattice);
+    SuperLatticeRank3D<T, DESCRIPTOR>  rank(sLattice);
+    vtkWriter.write(cuboid);
+    vtkWriter.write(rank);
+    vtkWriter.createMasterFile();
+    first = false;
   }
-
-  // Writes output on the console
-  if ( iT%statIter == 0 ) {
-    sLattice.setProcessingContext(ProcessingContext::Evaluation);
-
-    // Timer console output
-    timer.update( iT );
-    timer.printStep();
-
-    // Lattice statistics console output
-    sLattice.getStatistics().print( iT,converter.getPhysTime( iT ) );
-
-    // Drag, lift, pressure drop
-    AnalyticalFfromSuperF3D<T> intpolatePressure( pressure, true );
-    SuperLatticePhysDrag3D<T,DESCRIPTOR> drag( sLattice, superGeometry, 5, converter );
-
-    olb::Vector<T, 3> point1V = superGeometry.getStatistics().getCenterPhysR( 5 );
-    olb::Vector<T, 3> point2V = superGeometry.getStatistics().getCenterPhysR( 5 );
-    T point1[3] = {};
-    T point2[3] = {};
-    for ( int i = 0; i<3; i++ ) {
-      point1[i] = point1V[i];
-      point2[i] = point2V[i];
-    }
-    point1[0] = superGeometry.getStatistics().getMinPhysR( 5 )[0] - converter.getPhysDeltaX();
-    point2[0] = superGeometry.getStatistics().getMaxPhysR( 5 )[0] + converter.getPhysDeltaX();
-
-    T p1, p2;
-    intpolatePressure( &p1,point1 );
-    intpolatePressure( &p2,point2 );
-
-    clout << "pressure1=" << p1;
-    clout << "; pressure2=" << p2;
-
-    T pressureDrop = p1-p2;
-    clout << "; pressureDrop=" << pressureDrop;
-
-    T dragA[3];
-    int input1[0];
-    drag( dragA, input1 );
-    clout << "; drag=" << dragA[0] << "; lift=" << dragA[1] << std::endl;
-
-    dragCoefficient = dragA[0];
-
-    int input[4] = {};
-    SuperMax3D<T> yPlusMaxF( yPlus, superGeometry, 1 );
-    T yPlusMax[1];
-    yPlusMaxF( yPlusMax,input );
-    clout << "yPlusMax=" << yPlusMax[0] << std::endl;
-
-    if (!eoc) {
-      // set data for gnuplot: input={xValue, yValue(s), names (optional), position of key (optional)}
-      gplot.setData( converter.getPhysTime( iT ), {dragA[0], 5.58}, {"drag(openLB)", "drag(schaeferTurek)"}, "bottom right", {'l','l'} );
-
-      // every (iT%vtkIter) write an png of the plot
-      if ( iT%( vtkIter ) == 0 ) {
-        // writes pngs: input={name of the files (optional), x range for the plot (optional)}
-        gplot.writePNG( iT, maxPhysT );
-      }
-    }
-  }
-
-  return dragCoefficient;
-
-
-}
-
-T simulateCylinder( int N, Gnuplot<T>& gplot, bool eoc )
-{
-
-  // === 1st Step: Initialization ===
-  singleton::directories().setOutputDir( "./tmp/" );
-  OstreamManager clout( std::cout,"main" );
-  // display messages from every single mpi process
-  //clout.setMultiOutput(true);
-
-  UnitConverterFromResolutionAndRelaxationTime<T, DESCRIPTOR> const converter(
-    int {N},              // resolution: number of voxels per charPhysL
-    (T)   0.53,           // latticeRelaxationTime: relaxation time, have to be greater than 0.5!
-    (T)   0.1,            // charPhysLength: reference length of simulation geometry
-    (T)   0.2,            // charPhysVelocity: maximal/highest expected velocity during simulation in __m / s__
-    (T)   0.2*2.*0.05/Re, // physViscosity: physical kinematic viscosity in __m^2 / s__
-    (T)   1.0             // physDensity: physical density in __kg / m^3__
-  );
-  // Prints the converter log as console output
-  converter.print();
-  // Writes the converter log in a file
-  converter.write("cylinder3d");
-
-
-  // === 2nd Step: Prepare Geometry ===
-
-  // Instantiation of the STLreader class
-  // file name, voxel size in meter, stl unit in meter, outer voxel no., inner voxel no.
-  STLreader<T> stlReader( "../../laminar/cylinder3d/cylinder3d.stl", converter.getPhysDeltaX(), 0.001);
-  IndicatorLayer3D<T> extendedDomain( stlReader, converter.getPhysDeltaX() );
-
-  // Instantiation of a cuboidDecomposition with weights
-#ifdef PARALLEL_MODE_MPI
-  const int noOfCuboids = singleton::mpi().getSize();
-#else
-  const int noOfCuboids = 7;
 #endif
-  CuboidDecomposition3D<T> cuboidDecomposition( extendedDomain, converter.getPhysDeltaX(), noOfCuboids );
 
-  // Instantiation of a loadBalancer
-  HeuristicLoadBalancer<T> loadBalancer( cuboidDecomposition );
+  const std::size_t vtmIter  = std::max<std::size_t>(1, converter.getLatticeTime(iTwrite));
+  const std::size_t statIter = std::max<std::size_t>(1, converter.getLatticeTime(maxPhysT/20.));
 
-  // Instantiation of a superGeometry
-  SuperGeometry<T,3> superGeometry( cuboidDecomposition, loadBalancer );
+  if (iT % vtmIter == 0) {
+#ifdef WriteVTK
+    sLattice.setProcessingContext(ProcessingContext::Evaluation);
+    vtkWriter.write(iT);
+#endif
+  }
 
-  prepareGeometry( extendedDomain, stlReader, superGeometry, converter.getPhysDeltaX() );
+  if (iT % statIter == 0) {
+    sLattice.setProcessingContext(ProcessingContext::Evaluation);
+    timer.update(iT);
+    timer.printStep();
+    sLattice.getStatistics().print((int)iT, converter.getPhysTime(iT));
 
-  // === 3rd Step: Prepare Lattice ===
+#ifndef PARALLEL_MODE_MPI
+    if (xParticleSystem.size() > 0) {
+      io::printResolvedParticleInfo(xParticleSystem.get(0));
+    }
+#endif
+  }
+}
+
+// -------------------- Build plate once (no z-extent overlap) -----------------
+template <typename XPSys>
+void buildPlateForFrame(XPSys& psys,
+                        const std::vector<SliceGeom>& geom,
+                        T tPhys, T epsilon, T /*overlap*/,
+                        bool doCheckErrors)
+{
+  psys.template defineDynamics<VerletParticleDynamics<T,PARTICLETYPE>>();
+
+  const T segLen = plateLenZ / T(Nslice);
+  const Vector<T,3> segExtent = { plateLenX, plateLenY, segLen };
+
+  const T a0         = waveAmpY;
+  const T dphase_dz  = T(2.0*M_PI) / waveLambda;
+  const T twoPiF     = T(2.0*M_PI) * freqHz;
+
+  for (int i=0; i<Nslice; ++i) {
+    const T z       = geom[i].z;
+    const T Ax      = geom[i].Ax;
+    const T dA_dz   = geom[i].dA_dz;
+
+    const T phase = T(2.0*M_PI)*( z / waveLambda - freqHz*tPhys ) + phi0;
+    const T s = std::sin(phase);
+    const T c = std::cos(phase);
+
+    const T yc   = plateCenter[1] + a0 * Ax * s;
+    const T dYdz = (a0*dA_dz)*s + (a0*Ax)*c * dphase_dz;
+
+    const Vector<T,3> segCenter = { plateCenter[0], yc, z };
+    const Vector<T,3> segOri    = { std::atan(dYdz), T(0), T(0) };
+
+    const T dYdt     = - twoPiF * a0 * Ax * c;
+    const T ddYdz_dt = - twoPiF * a0 * ( dA_dz*c - Ax*s*dphase_dz );
+    const T rollDot  = ddYdz_dt / ( T(1) + dYdz*dYdz );
+
+    const Vector<T,3> vLin = { T(0), dYdt,  T(0) };
+    const Vector<T,3> vAng = { rollDot, T(0), T(0) };
+
+    creators::addResolvedCuboid3D(psys, segCenter, segExtent,
+                                  epsilon, plateDensity, segOri, vLin, vAng);
+  }
+
+  if (doCheckErrors) {
+    psys.checkForErrors();
+  }
+}
+
+// -------------------- Main ---------------------------------------------------
+int main(int argc, char* argv[])
+{
+  initialize(&argc, &argv);
+  singleton::directories().setOutputDir("./tmp/");
+  OstreamManager clout(std::cout, "main");
+
+  UnitConverterFromResolutionAndLatticeVelocity<T,DESCRIPTOR> converter(
+    (int)res,
+    (T)   charLatticeVelocity,
+    (T)   charPhysLength,
+    (T)   charPhysVelocity,
+    (T)   physViscosity,
+    (T)   physDensity
+  );
+  converter.print();
+
+  // Geometry decomposition
+  Vector<T,3> origin(0.);
+  Vector<T,3> extend(lengthX, lengthY, lengthZ);
+  IndicatorCuboid3D<T> box(extend, origin);
+
+#ifdef PARALLEL_MODE_MPI
+  CuboidDecomposition3D<T> cuboidDecomposition(box, converter.getPhysDeltaX(),
+                                               singleton::mpi().getSize());
+#else
+  CuboidDecomposition3D<T> cuboidDecomposition(box, converter.getPhysDeltaX(), 7);
+#endif
+  cuboidDecomposition.print();
+
+  HeuristicLoadBalancer<T> loadBalancer(cuboidDecomposition);
+  SuperGeometry<T,3> superGeometry(cuboidDecomposition, loadBalancer, /*overlap*/2);
+  prepareGeometry(converter, superGeometry);
+
+  // Lattice
   SuperLattice<T, DESCRIPTOR> sLattice(converter, superGeometry);
+  prepareLattice(sLattice, converter, superGeometry);
 
-  //prepareLattice and set boundaryCondition
-  prepareLattice( sLattice, stlReader, superGeometry );
+  // Particles
+  const T dx = converter.getPhysDeltaX();
+  const T epsilon = T(0.5) * dx; // smoothing
 
-  // === 4th Step: Main Loop with Timer ===
-  clout << "starting simulation..." << std::endl;
-  util::Timer<T> timer( converter.getLatticeTime( maxPhysT ), superGeometry.getStatistics().getNvoxel() );
+  const auto slices = precomputeSlices();
+
+#ifdef PARALLEL_MODE_MPI
+  SuperParticleSystem<T,PARTICLETYPE> framePS(superGeometry);
+#else
+  ParticleSystem<T,PARTICLETYPE> framePS;
+#endif
+  buildPlateForFrame(framePS, slices, T(0), epsilon, T(0), /*doCheckErrors=*/true);
+
+  const Vector<T,3> zeroAccel = { T(0), T(0), T(0) };
+  ParticleManager<T,DESCRIPTOR,PARTICLETYPE> pm(
+    framePS, superGeometry, sLattice, converter, zeroAccel);
+
+  // Time loop
+  Timer<T> timer(converter.getLatticeTime(maxPhysT),
+                 superGeometry.getStatistics().getNvoxel());
   timer.start();
 
-  T drag = 0;
+  clout << "MaxIT: " << converter.getLatticeTime(maxPhysT) << std::endl;
 
-  for (std::size_t iT = 0; iT < converter.getLatticeTime( maxPhysT ); ++iT) {
-    // === 5th Step: Definition of Initial and Boundary Conditions ===
-    setBoundaryValues( sLattice, iT, superGeometry );
+  for (std::size_t iT = 0; iT < converter.getLatticeTime(maxPhysT); ++iT) {
+    const T tPhys = converter.getPhysTime(iT);
 
-    // === 6th Step: Collide and Stream Execution ===
-    sLattice.collideAndStream();
+    // Inlet/outlet BC updates (ramp)
+    setBoundaryValues(sLattice, converter, iT, superGeometry);
 
-    // === 7th Step: Computation and Output of the Results ===
-    if (iT % converter.getLatticeTime( .1 ) == 0)
-    {
-      drag = getResults( sLattice, iT, superGeometry, timer, stlReader, gplot, eoc );
+    // Update kinematics
+#ifdef PARALLEL_MODE_MPI
+    ParallelSliceUpdater updater(tPhys, slices);
+    communication::forParticlesInSuperParticleSystem<
+      T, PARTICLETYPE, conditions::valid_particle_centres>(framePS, updater);
+#else
+    for (int i = 0; i < int(framePS.size()); ++i) {
+      updateSlice(i, tPhys, framePS.get(i), slices);
     }
+#endif
+
+    // Two-way coupling
+    pm.execute<
+      couple_lattice_to_particles<T,DESCRIPTOR,PARTICLETYPE>
+#ifdef PARALLEL_MODE_MPI
+      , communicate_surface_force<T,PARTICLETYPE>
+      , update_particle_core_distribution<T, PARTICLETYPE>
+#endif
+    >();
+    pm.execute< couple_particles_to_lattice<T,DESCRIPTOR,PARTICLETYPE> >();
+
+    // Step + output
+    sLattice.collideAndStream();
+    getResults(sLattice, converter, iT, superGeometry, timer, framePS);
   }
 
   timer.stop();
   timer.printSummary();
-
-  return drag;
+  return 0;
 }
-
-
-
-
-#endif
