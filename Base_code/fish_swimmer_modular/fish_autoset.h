@@ -1,8 +1,13 @@
 /*
- * fish_autoset.h — Automatic parameter computation and preset selection.
+ * fish_autoset.h — Stability-aware automatic parameter computation.
  *
  * Defines resolution presets (FAST / BALANCED / ACCURATE), computes LBM
- * parameters, dynamically caps penalAlpha, and handles CLI overrides.
+ * parameters using inverted stability-first logic, auto-tunes Smagorinsky
+ * constant, and handles CLI overrides.
+ *
+ * Key idea: instead of prescribing Ma and hoping tau is stable, each preset
+ * prescribes a tau stability margin.  dt is chosen as the most restrictive
+ * of the tau constraint and the CFL constraint.  Ma becomes a consequence.
  *
  * Requires: fish_geometry.h (nacaHalfThickness, planformHalfWidth, PI_, etc.)
  */
@@ -16,9 +21,12 @@ namespace autoset {
 struct Result {
   T dx, dt, tau, omega, uLat, Ma_eff, cs;
   T uPeakLat;        // estimated peak lattice velocity
+  T tau_smago;        // Smagorinsky-enhanced tau
+  T smagoCs;         // auto-computed (or user-overridden) Smagorinsky constant
   int cellsThick;    // cells across body half-thickness
   int nx, ny, nz;
   long totalCells;
+  bool cflBinding;   // true if CFL was the tighter constraint
 };
 
 } // namespace autoset
@@ -26,7 +34,36 @@ struct Result {
 // ============================================================================
 // CLI overrides (--key=value)
 // ============================================================================
+static bool smagoOverridden = false;  // track if user set --smago
+
+// BC name helpers
+static const char* bcName(BC b) {
+  switch (b) {
+    case BC::WALL:     return "wall";
+    case BC::PRESSURE: return "pressure";
+    case BC::PERIODIC: return "periodic";
+    case BC::VELOCITY: return "velocity";
+  }
+  return "unknown";
+}
+
+static BC parseBC(const std::string& s) {
+  if (s == "wall"     || s == "w") return BC::WALL;
+  if (s == "pressure" || s == "p") return BC::PRESSURE;
+  if (s == "periodic" || s == "r") return BC::PERIODIC;
+  if (s == "velocity" || s == "v") return BC::VELOCITY;
+  return BC::WALL;  // default
+}
+
+// Face names: X−, X+, Y−, Y+, Z−, Z+
+static const char* faceName[6] = {"X-","X+","Y-","Y+","Z-","Z+"};
+
 static void applyCliOverrides(int argc, char** argv, T& t0, T& tr) {
+  // BC face CLI keys: --bc-xm, --bc-xp, --bc-ym, --bc-yp, --bc-zm, --bc-zp
+  const char* bcKeys[6] = {"--bc-xm","--bc-xp","--bc-ym","--bc-yp","--bc-zm","--bc-zp"};
+  const char* bcVelKeys[6] = {"--bc-xm-vel","--bc-xp-vel","--bc-ym-vel",
+                               "--bc-yp-vel","--bc-zm-vel","--bc-zp-vel"};
+
   for (int i = 1; i < argc; ++i) {
     std::string a(argv[i]);
     auto eq = a.find('=');  if (eq == std::string::npos) continue;
@@ -35,14 +72,29 @@ static void applyCliOverrides(int argc, char** argv, T& t0, T& tr) {
       if (k == "--t0")         t0             = (T)std::stod(v);
       if (k == "--ramp")       tr             = (T)std::stod(v);
       if (k == "--pose-fixed") POSE_FIXED     = (std::stoi(v) != 0);
-      if (k == "--ma")         MaTarget       = (T)std::stod(v);
       if (k == "--tmax")       maxPhysT       = (T)std::stod(v);
-      if (k == "--res")        res            = std::stoi(v);
       if (k == "--nu")         physViscosity  = (T)std::stod(v);
       if (k == "--freq")       fishHz         = (T)std::stod(v);
       if (k == "--amp")        fishAmp0       = (T)std::stod(v);
       if (k == "--len")        fishLenZ       = (T)std::stod(v);
-      if (k == "--smago")      smagoConst     = (T)std::stod(v);
+      if (k == "--smago") {
+        smagoConst     = (T)std::stod(v);
+        smagoOverridden = true;
+      }
+      // Per-face BC overrides
+      for (int f = 0; f < 6; ++f) {
+        if (k == bcKeys[f])    bcFace[f] = parseBC(v);
+        if (k == bcVelKeys[f]) {
+          // Parse "ux,uy,uz"
+          auto c1 = v.find(',');
+          auto c2 = v.find(',', c1+1);
+          if (c1 != std::string::npos && c2 != std::string::npos) {
+            bcVelocity[f][0] = (T)std::stod(v.substr(0, c1));
+            bcVelocity[f][1] = (T)std::stod(v.substr(c1+1, c2-c1-1));
+            bcVelocity[f][2] = (T)std::stod(v.substr(c2+1));
+          }
+        }
+      }
       if (k == "--auto-yes")   ;  // handled below
     } catch (...) {}
   }
@@ -54,8 +106,8 @@ static void applyCliOverrides(int argc, char** argv, T& t0, T& tr) {
 struct Preset {
   const char* name;
   const char* desc;
-  T Ma;
   int cellsPerHalf;   // cells across body half-thickness
+  T   tauMargin;      // guaranteed (tau - 0.5) margin
 };
 
 struct PresetInfo {
@@ -82,25 +134,34 @@ static bool runAutoSetup(int argc, char** argv,
   const T L       = fishLenZ;
   const T cs_     = T(1) / std::sqrt(T(3));
 
-  // Characteristic velocity: tail-tip peak (with tangential factor)
-  const T V_transverse = T(2) * PI_ * fishHz * fishAmp0;
-  const T tangentialFactor = T(1.3);
-  const T V_tail = V_transverse * tangentialFactor;
+  // Characteristic velocity: peak transverse velocity of the tail tip.
+  // This is the physical velocity scale of the undulatory flow (used for Re).
+  const T V_char = T(2) * PI_ * fishHz * fishAmp0;
 
-  const T Re_user = V_transverse * L / physViscosity;
+  const T Re_user = V_char * L / physViscosity;
 
-  // CFL constraint
-  const T uLatCFLlimit = T(0.20);
-  const T Ma_CFL = uLatCFLlimit / cs_;
+  // CFL safety: after dt is set, we check worst-case lattice velocity.
+  // Peak surface velocity includes tangential component from wave propagation:
+  //   tangentialFactor = sqrt(1 + (2*pi*A0/lambda)^2)
+  // Free swimming adds body translation on top of skeleton velocity.
+  const T slopeMax = T(2) * PI_ * fishAmp0 / fishLambda;
+  const T tangentialFactor = std::sqrt(T(1) + slopeMax * slopeMax);
+  const T freeSwimFactor   = POSE_FIXED ? T(1.0) : T(2.0);
+  const T cflSafetyFactor  = tangentialFactor * freeSwimFactor;
+  const T uLatCFLtarget    = T(0.150);  // CFL target for sizing dt (with headroom)
+  const T uLatCFLlimit     = T(0.20);  // display: hard limit for OK/marginal/EXCEEDED
 
   // Body half-thickness at max section (~30% chord)
   const T bodyHalfThick = T(0.5) * naca_tc * L;
 
-  // Preset definitions: resolution via cells across half-thickness
+  // Typical strain rate near body (for Smagorinsky estimation)
+  const T S_typ = V_char / L;
+
+  // Preset definitions: resolution + stability margin
   Preset presets[3] = {
-    { "FAST",     "Coarse grid, high Ma  (2 cells/half-thick)",  0.20, 2 },
-    { "BALANCED", "Moderate grid and Ma  (3 cells/half-thick)",  0.10, 3 },
-    { "ACCURATE", "Fine grid, low Ma     (5 cells/half-thick)",  0.05, 5 },
+    { "FAST",     "Coarse grid, thin margin  (2 cells/half-thick)",  2, T(0.005) },
+    { "BALANCED", "Moderate grid and margin  (3 cells/half-thick)",  3, T(0.01)  },
+    { "ACCURATE", "Fine grid, wide margin    (5 cells/half-thick)",  5, T(0.02)  },
   };
 
   auto fmtSci = [](T v, int prec) {
@@ -110,29 +171,66 @@ static bool runAutoSetup(int argc, char** argv,
     std::ostringstream ss; ss << std::fixed << std::setprecision(prec) << v; return ss.str();
   };
 
-  // Compute LBM parameters from preset + user physics
+  // Compute LBM parameters: stability-first logic
   auto computePreset = [&](const Preset& p) {
+    // Step 1: grid spacing from body resolution
     T dx_thick = bodyHalfThick / p.cellsPerHalf;
     int cellsPerL_eff = std::max(1, (int)std::ceil(L / dx_thick));
     T dx_p = L / cellsPerL_eff;
 
-    T Ma_eff = std::min(p.Ma, Ma_CFL);
-    T uLat_p = Ma_eff * cs_;
-    T dt_p   = uLat_p * dx_p / V_tail;
+    // Step 2: dt from tau stability constraint (tau_bare ≥ 0.5 + margin)
+    T dt_from_tau = p.tauMargin * dx_p * dx_p * cs_ * cs_ / physViscosity;
+
+    // Step 3: dt from CFL constraint (upper bound on dt)
+    // The estimated peak lattice velocity (V_char × cflSafetyFactor × dt/dx)
+    // must stay below uLatCFLtarget.  The safety factor accounts for
+    // tangential wave-propagation velocity and free-swim body translation.
+    T dt_from_CFL = uLatCFLtarget * dx_p / (V_char * cflSafetyFactor);
+
+    // Step 4: take the tighter constraint
+    bool cflBinding = (dt_from_CFL < dt_from_tau);
+    T dt_p = std::min(dt_from_tau, dt_from_CFL);
+
+    // Step 5: derived quantities (Ma is now a consequence)
     T tau_p  = physViscosity * dt_p / (dx_p * dx_p * cs_ * cs_) + T(0.5);
+    T uLat_p = V_char * dt_p / dx_p;
+    T Ma_p   = uLat_p / cs_;
+
+    // Step 6: auto Smagorinsky constant
+    T Cs_auto = T(0.1);  // minimal default
+    if (!smagoOverridden) {
+      T tau_target_smago = T(0.5) + p.tauMargin;
+      if (tau_p < tau_target_smago) {
+        // Need Smagorinsky to boost effective tau
+        T deficit = tau_target_smago - tau_p;
+        T nu_smago_needed = deficit * dx_p * dx_p * cs_ * cs_ / dt_p;
+        // nu_smago = (Cs*dx)^2 * S  =>  Cs = sqrt(nu_smago / (dx^2 * S))
+        Cs_auto = std::sqrt(nu_smago_needed / (dx_p * dx_p * S_typ));
+      }
+      Cs_auto = std::max(T(0.1), std::min(T(0.5), Cs_auto));
+    } else {
+      Cs_auto = smagoConst;  // user override
+    }
+
+    // Step 7: Smagorinsky-enhanced tau
+    T nu_smago = (Cs_auto * dx_p) * (Cs_auto * dx_p) * S_typ;
+    T tau_smago_p = tau_p + nu_smago * dt_p / (dx_p * dx_p * cs_ * cs_);
 
     int nx_p = std::max(3, (int)std::lround(lengthX / dx_p));
     int ny_p = std::max(3, (int)std::lround(lengthY / dx_p));
     int nz_p = std::max(3, (int)std::lround(lengthZ / dx_p));
     long totalCells_p = (long)nx_p * ny_p * nz_p;
 
-    T uPeakLat = uLat_p;
     int cellsThick = std::max(1, (int)std::lround(bodyHalfThick / dx_p));
+
+    // uPeakLat estimates worst-case lattice velocity including tangential + free-swim
+    T uPeakLat_p = V_char * cflSafetyFactor * dt_p / dx_p;
 
     autoset::Result r;
     r.dx = dx_p;  r.dt = dt_p;  r.tau = tau_p;  r.omega = T(1)/tau_p;
-    r.uLat = uLat_p;  r.Ma_eff = Ma_eff;  r.cs = cs_;
-    r.uPeakLat = uPeakLat;  r.cellsThick = cellsThick;
+    r.uLat = uLat_p;  r.Ma_eff = Ma_p;  r.cs = cs_;
+    r.uPeakLat = uPeakLat_p;  r.tau_smago = tau_smago_p;  r.smagoCs = Cs_auto;
+    r.cellsThick = cellsThick;  r.cflBinding = cflBinding;
     r.nx = nx_p;  r.ny = ny_p;  r.nz = nz_p;  r.totalCells = totalCells_p;
     return r;
   };
@@ -152,13 +250,6 @@ static bool runAutoSetup(int argc, char** argv,
       pi.memStr = fmtFix(pi.mem,1) + " GB";
   }
 
-  // Estimate Smagorinsky-enhanced tau near body
-  auto tauSmago = [&](const autoset::Result& c) {
-    const T S_typ = V_tail / L;
-    const T nu_smago = (smagoConst * c.dx) * (smagoConst * c.dx) * S_typ;
-    return c.tau + nu_smago * c.dt / (c.dx * c.dx * cs_ * cs_);
-  };
-
   int choice = -1;
 
   if (singleton::mpi().isMainProcessor()) {
@@ -170,8 +261,10 @@ static bool runAutoSetup(int argc, char** argv,
       << "  Your physics (these do NOT change between presets):\n"
       << "    Re        = " << fmtFix(Re_user,0) << "\n"
       << "    nu        = " << fmtSci(physViscosity,2) << " m^2/s\n"
-      << "    V_tail    = " << fmtFix(V_tail,4) << " m/s  (charPhysVelocity)\n"
-      << "    V_trans   = " << fmtFix(V_transverse,4) << " m/s  (2*pi*f*A, used for Re)\n"
+      << "    V_char    = " << fmtFix(V_char,4) << " m/s  (2*pi*f*A, charPhysVelocity)\n"
+      << "    CFL safety= x" << fmtFix(cflSafetyFactor,2)
+        << "  (tangential x" << fmtFix(tangentialFactor,2)
+        << ", free-swim x" << fmtFix(freeSwimFactor,1) << ")\n"
       << "    Body      = " << fmtFix(L*100,1) << " cm long, "
         << fmtFix(bodyHalfThick*2*1000,1) << " mm thick (NACA "
         << fmtFix(naca_tc*100,0) << ")\n"
@@ -179,13 +272,16 @@ static bool runAutoSetup(int argc, char** argv,
         << fmtFix(lengthY*100,1) << " x "
         << fmtFix(lengthZ*100,1) << " cm\n"
       << "    Duration  = " << fmtFix(maxPhysT,2) << " s\n"
-      << "    Collision = Smagorinsky-BGK (Cs=" << fmtFix(smagoConst,2) << ")\n"
+      << "    Free swim = " << (POSE_FIXED ? "NO (pose fixed)" : "YES (6-DOF)") << "\n"
+      << "    BC        = " << faceName[0] << ":" << bcName(bcFace[0])
+        << "  " << faceName[1] << ":" << bcName(bcFace[1])
+        << "  " << faceName[2] << ":" << bcName(bcFace[2])
+        << "  " << faceName[3] << ":" << bcName(bcFace[3])
+        << "  " << faceName[4] << ":" << bcName(bcFace[4])
+        << "  " << faceName[5] << ":" << bcName(bcFace[5]) << "\n"
       << "\n"
-      << "  Safety limits:\n"
-      << "    CFL:      Ma < " << fmtFix(Ma_CFL,2)
-        << "  (tail-tip lattice vel < " << fmtFix(uLatCFLlimit,2) << ")\n"
-      << "    Stability: Smagorinsky Cs=" << fmtFix(smagoConst,2)
-        << " (no artificial tau floor)\n"
+      << "  Stability-first autoset: tau margin and Smagorinsky are\n"
+      << "  auto-tuned per preset.  Ma is a consequence, not an input.\n"
       << "\n"
       << "================================================================\n"
       << "  Choose numerical quality:\n"
@@ -194,7 +290,6 @@ static bool runAutoSetup(int argc, char** argv,
     for (int i = 0; i < 3; ++i) {
       auto& pi = info[i];
       auto& c  = pi.cfg;
-      const T tau_eff = tauSmago(c);
 
       std::cout << "\n"
         << "  [" << (i+1) << "] " << presets[i].name << " — " << presets[i].desc << "\n"
@@ -205,16 +300,21 @@ static bool runAutoSetup(int argc, char** argv,
           << "  (" << c.cellsThick << " cells across body half-thickness)\n"
         << "    dx          = " << fmtFix(c.dx*T(1000),2) << " mm\n";
 
-      std::cout << "    Ma          = " << fmtFix(c.Ma_eff,3);
-      if (c.Ma_eff < presets[i].Ma - T(0.001))
-        std::cout << "  (limited by CFL from " << fmtFix(presets[i].Ma,2) << ")";
-      std::cout << "\n";
+      std::cout
+        << "    tau margin  = " << fmtFix(presets[i].tauMargin,3)
+          << "  (tau_target = " << fmtFix(T(0.5)+presets[i].tauMargin,3) << ")\n"
+        << "    tau (bare)  = " << fmtFix(c.tau,6)
+          << "  (tau-0.5 = " << fmtSci(c.tau - T(0.5), 2) << ")\n"
+        << "    tau (smago) ~ " << fmtFix(c.tau_smago,4) << "\n";
 
       std::cout
-        << "    tau (bare)   = " << fmtFix(c.tau,6)
-          << "  (tau-0.5 = " << fmtSci(c.tau - T(0.5), 2) << ")\n"
-        << "    tau (smago)  ~ " << fmtFix(tau_eff,4) << "  (near body)\n"
+        << "    Ma          = " << fmtFix(c.Ma_eff,3)
+          << "  (auto-derived, " << (c.cflBinding ? "CFL-limited" : "tau-limited") << ")\n"
         << "    dt          = " << fmtSci(c.dt,2) << " s\n";
+
+      std::cout
+        << "    Smagorinsky = " << fmtFix(info[i].cfg.smagoCs,3)
+          << (smagoOverridden ? "  (user override)" : "  (auto)") << "\n";
 
       std::cout
         << "    u_peak      = " << fmtFix(c.uPeakLat,3)
@@ -300,29 +400,19 @@ static bool runAutoSetup(int argc, char** argv,
   const PresetInfo& pi = info[choice - 1];
   cfg_out = pi.cfg;
 
+  // Apply auto-computed globals
+  if (!smagoOverridden) {
+    smagoConst = info[choice - 1].cfg.smagoCs;
+  }
+
   const int resEquiv = std::max(1, (int)std::lround(fishLenZ / cfg_out.dx));
   conv_out = new UnitConverterFromResolutionAndLatticeVelocity<T,DESCRIPTOR>(
-      resEquiv, cfg_out.uLat, fishLenZ, V_tail,
+      resEquiv, cfg_out.uLat, fishLenZ, V_char,
       physViscosity, physDensity);
-
-  // Dynamic penalAlpha capping: alpha_max ≈ 0.4 / (tau - 0.5)
-  {
-    const T tau_actual = conv_out->getLatticeRelaxationTime();
-    const T dtau = std::max(tau_actual - T(0.5), T(0.001));
-    const T alpha_max = T(0.4) / dtau;
-    if (penalAlpha > alpha_max) {
-      penalAlpha = alpha_max;
-    }
-    if (singleton::mpi().isMainProcessor()) {
-      std::cout << "[AutoSetup] penalAlpha = " << penalAlpha
-                << " (max for tau=" << tau_actual << " is " << alpha_max << ")\n";
-    }
-  }
 
   // Summary output
   if (singleton::mpi().isMainProcessor()) {
     const T maxPlanfHalf = planformHalfWidth(T(0.3), fishLenZ, planform_tc);
-    const T tau_eff = tauSmago(cfg_out);
 
     std::cout << "\n"
       << "================================================================\n"
@@ -334,8 +424,10 @@ static bool runAutoSetup(int argc, char** argv,
       << "    Re           = " << fmtFix(Re_user,0) << "\n"
       << "    nu           = " << fmtSci(physViscosity,2) << " m^2/s\n"
       << "    rho          = " << fmtFix(physDensity,0) << " kg/m^3\n"
-      << "    V_tail       = " << fmtFix(V_tail,4) << " m/s  (charPhysVelocity)\n"
-      << "    V_trans      = " << fmtFix(V_transverse,4) << " m/s  (2*pi*f*A)\n"
+      << "    V_char       = " << fmtFix(V_char,4) << " m/s  (2*pi*f*A, charPhysVelocity)\n"
+      << "    CFL safety   = x" << fmtFix(cflSafetyFactor,2)
+        << "  (tangential x" << fmtFix(tangentialFactor,2)
+        << ", free-swim x" << fmtFix(freeSwimFactor,1) << ")\n"
       << "\n"
       << "  Fish body\n"
       << "  ---------\n"
@@ -359,22 +451,30 @@ static bool runAutoSetup(int argc, char** argv,
         << fmtFix(lengthY*100,1) << " x "
         << fmtFix(lengthZ*100,1) << " cm\n"
       << "    duration     = " << fmtFix(maxPhysT,2) << " s\n"
+      << "    free swim    = " << (POSE_FIXED ? "NO" : "YES") << "\n"
+      << "    BC  " << faceName[0] << "=" << bcName(bcFace[0])
+        << "  " << faceName[1] << "=" << bcName(bcFace[1])
+        << "  " << faceName[2] << "=" << bcName(bcFace[2])
+        << "  " << faceName[3] << "=" << bcName(bcFace[3])
+        << "  " << faceName[4] << "=" << bcName(bcFace[4])
+        << "  " << faceName[5] << "=" << bcName(bcFace[5]) << "\n"
       << "\n"
       << "  LBM numerics (" << chosen.name << ")\n"
       << "  ---------------\n"
-      << "    Ma           = " << fmtFix(cfg_out.Ma_eff,3) << "\n"
-      << "    N/L          = " << pi.nlEff
-        << "  (" << cfg_out.cellsThick << " cells/half-thick)\n"
+      << "    tau margin   = " << fmtFix(chosen.tauMargin,3) << "\n"
       << "    tau (bare)   = " << fmtFix(cfg_out.tau,6)
         << "  (tau-0.5 = " << fmtSci(cfg_out.tau-T(0.5),2) << ")\n"
-      << "    tau (smago)  ~ " << fmtFix(tau_eff,4)
-        << "  (estimated near body)\n"
+      << "    tau (smago)  ~ " << fmtFix(cfg_out.tau_smago,4) << "\n"
+      << "    Ma           = " << fmtFix(cfg_out.Ma_eff,3)
+        << "  (" << (cfg_out.cflBinding ? "CFL-limited" : "tau-limited") << ")\n"
+      << "    N/L          = " << pi.nlEff
+        << "  (" << cfg_out.cellsThick << " cells/half-thick)\n"
       << "    dx           = " << fmtFix(cfg_out.dx*T(1000),3) << " mm\n"
       << "    dt           = " << fmtSci(cfg_out.dt,3) << " s\n"
       << "    u_lattice    = " << fmtFix(cfg_out.uLat,4) << "\n"
       << "    omega        = " << fmtFix(cfg_out.omega,4) << "\n"
-      << "    Smagorinsky  = " << fmtFix(smagoConst,2) << "\n"
-      << "    penalAlpha   = " << fmtFix(penalAlpha,1) << "\n"
+      << "    Smagorinsky  = " << fmtFix(smagoConst,3)
+        << (smagoOverridden ? "  (user)" : "  (auto)") << "\n"
       << "\n"
       << "  Stability\n"
       << "  ---------\n"
@@ -387,6 +487,7 @@ static bool runAutoSetup(int argc, char** argv,
     else
       std::cout << "  EXCEEDED";
     std::cout << "\n"
+      << "    binding      = " << (cfg_out.cflBinding ? "CFL" : "tau") << "\n"
       << "\n"
       << "  Cost\n"
       << "  ----\n"

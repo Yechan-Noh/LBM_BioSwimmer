@@ -1,15 +1,16 @@
 /*
  * fish_swimmer_6dof.cpp — 3D undulatory fish swimmer.
  *
- * OpenLB 1.8, HLBM porous penalization, Smagorinsky-BGK, D3Q19.
+ * OpenLB 1.8, PSM collision (Smagorinsky-BGK), D3Q19.
+ * Wen (2014) momentum exchange for force/torque computation.
  * NACA 0012 body of revolution with carangiform undulatory kinematics.
- * 6-DOF velocity-Verlet integrator with quaternion rotation.
+ * 6-DOF Velocity-Verlet integrator with quaternion rotation.
  *
  * All user-settable parameters are defined below.
  *
  * Module headers (included in order):
  *   fish_geometry.h — Body shape, kinematics, painter, domain setup
- *   fish_engine.h   — Force/torque extraction, 6-DOF integrator
+ *   fish_engine.h   — Wen force/torque extraction, 6-DOF integrator
  *   fish_io.h       — VTK, CSV, console output
  *   fish_autoset.h  — Preset selection, parameter computation, CLI parsing
  */
@@ -27,55 +28,42 @@
 #include <iomanip>
 #include <fstream>
 #include <sstream>
-#include <list>
 #include "particles/functions/eulerRotation.h"
 
 using namespace olb;
 using namespace olb::descriptors;
-using namespace olb::graphics;
 using namespace olb::util;
 
 using T = FLOATING_POINT_TYPE;
-using DESCRIPTOR = PorousParticleD3Q19Descriptor;
+using DESCRIPTOR = PSMD3Q19Descriptor;
 
 // ============================================================================
-//  Dynamics: Smagorinsky + PorousParticle BGK
+//  Dynamics: Smagorinsky + PSM (Partially Saturated Method)
 // ============================================================================
+// PSM blends fluid and solid distribution functions based on local porosity
+// (Krüger et al., The Lattice Boltzmann Method, 2017, pp. 447-451).
+// No penalAlpha needed — the solid-fluid coupling is governed by porosity and omega.
 template<typename T_, typename DESCRIPTOR_, typename MOMENTA_=momenta::BulkTuple>
-using SmagPorousParticleBGKdynamics = dynamics::Tuple<
+using SmagPSMBGKdynamics = dynamics::Tuple<
   T_, DESCRIPTOR_,
   MOMENTA_,
   equilibria::SecondOrder,
-  collision::SmagorinskyEffectiveOmega<collision::PorousParticle<collision::BGK>>,
-  dynamics::ExposePorousParticleMomenta
+  collision::SmagorinskyEffectiveOmega<collision::PSM<collision::BGK>>
 >;
 
 // ============================================================================
-//  User settings
+//  Simulation control — numerical knobs with sensible defaults
 // ============================================================================
 
-T smagoConst = 0.2;            // Smagorinsky constant
-
-// Simulation control
-T     MaTarget   = 0.05;       // target Mach number
-int   res        = 1;          // quality multiplier
-T     maxPhysT   = 3.0;        // [s] simulation duration
-T     iTwrite    = 0.005;       // [s] output interval
-
-// Pose control (runtime: --pose-fixed=0/1)
-bool        POSE_FIXED              = false;
-constexpr T POSE_UPDATE_START_TIME  = 0.00;  // [s]
-
-// Boundary conditions
-constexpr bool PERIODIC_Z = true;
-#define WriteVTK
+T     maxPhysT   = 2.0;        // [s] simulation duration
+T     iTwrite    = 0.01;       // [s] output interval
 
 // ============================================================================
-//  Physical parameters (SI)
+//  User physics (SI) — define your physical problem here
 // ============================================================================
 
 // Domain
-T lengthX = 0.15, lengthY = 0.15, lengthZ = 0.40;
+T lengthX = 0.05, lengthY = 0.20, lengthZ = 0.40;
 
 // Fluid (water at 20 °C)
 T physDensity   = 998.2;       // [kg/m³]
@@ -106,18 +94,37 @@ T addedMassCoefAxial      = 0.15;
 T addedMassCoefRotTransverse = 1.0;
 T addedMassCoefRotAxial      = 0.0;
 
-// Porous penalization
-T phiSolid   = 1e-6;          // porosity inside solid
-T penalAlpha = 200;            // penalization strength (autoset caps dynamically)
+// PSM solid porosity
+T phiSolid   = 1e-6;          // porosity inside solid (0 = fully solid)
 
 // Motion timing
 T motionStartTime = 0.00;     // [s]
-T rampDuration    = 0.00;     // [s]
+T rampDuration    = 0.25;     // [s]
 
 // Initial placement
 constexpr int INIT_POS_MODE = 1;  // 0 = absolute [m], 1 = domain fractions
 std::array<T,3> INIT_POS_M    = { 0.075, 0.075, 0.26  };
-std::array<T,3> INIT_POS_FRAC = { 0.50,  0.50,  0.66  };
+std::array<T,3> INIT_POS_FRAC = { 0.50,  0.50,  0.75  };
+
+// Pose control (runtime: --pose-fixed=0/1)
+bool        POSE_FIXED              = false;
+constexpr T POSE_UPDATE_START_TIME  = 0.00;  // [s]
+
+// Boundary conditions — per-face: 0=X−, 1=X+, 2=Y−, 3=Y+, 4=Z−, 5=Z+
+enum class BC { WALL, PRESSURE, PERIODIC, VELOCITY };
+BC bcFace[6] = { BC::PERIODIC, BC::PERIODIC,             // X−, X+
+                 BC::PERIODIC, BC::PERIODIC,             // Y−, Y+
+                 BC::PERIODIC, BC::PERIODIC };   // Z−, Z+
+// Velocity BC values [m/s] — only used for faces set to VELOCITY
+std::array<T,3> bcVelocity[6] = {
+  {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}
+};
+#define WriteVTK
+
+// ============================================================================
+//  Auto-computed (populated by autoset — do not set manually)
+// ============================================================================
+T smagoConst = 0.2;           // Smagorinsky constant (auto-tuned for stability)
 
 // ============================================================================
 //  Constants
@@ -165,7 +172,11 @@ int main(int argc, char* argv[])
 #else
   CuboidDecomposition3D<T> cuboids(box, dx, 1);
 #endif
-  if (PERIODIC_Z) cuboids.setPeriodicity(Vector<bool,3>{false, false, true});
+  const bool perioX = (bcFace[0]==BC::PERIODIC || bcFace[1]==BC::PERIODIC);
+  const bool perioY = (bcFace[2]==BC::PERIODIC || bcFace[3]==BC::PERIODIC);
+  const bool perioZ = (bcFace[4]==BC::PERIODIC || bcFace[5]==BC::PERIODIC);
+  if (perioX || perioY || perioZ)
+    cuboids.setPeriodicity(Vector<bool,3>{perioX, perioY, perioZ});
   cuboids.print();
 
   HeuristicLoadBalancer<T> loadBal(cuboids);
@@ -211,6 +222,7 @@ int main(int argc, char* argv[])
   // Time loop
   const std::size_t maxIt      = converter.getLatticeTime(maxPhysT);
   const std::size_t stepsWrite = std::max<std::size_t>(1, converter.getLatticeTime(iTwrite));
+  const std::size_t stepsDump  = std::max<std::size_t>(1, stepsWrite / 10);
 
   Timer<T> timer(maxIt, superGeometry.getStatistics().getNvoxel());
   timer.start();
@@ -218,28 +230,38 @@ int main(int argc, char* argv[])
   std::array<T,3> a_prev_trans = {T(0),T(0),T(0)};
   std::array<T,3> al_prev_rot  = {T(0),T(0),T(0)};
 
+  // -----------------------------------------------------------------------
+  // Time loop — OpenLB standard PSM coupling order:
+  //   1. computeForceTorque   (from PRE-collision populations)
+  //   2. updatePose6DOF       (Velocity-Verlet integration)
+  //   3. paintShell           (write porosity & solid velocity)
+  //   4. output / diagnostics
+  //   5. collideAndStream     (PSM acts here)
+  // -----------------------------------------------------------------------
   for (std::size_t iT = 0; iT < maxIt; ++iT) {
     const T tPhys = converter.getPhysTime(iT);
 
-    // Paint porosity and skeleton velocity
-    paintShell(sLattice, converter, superGeometry, P, tPhys,
-               fishLenZ, naca_tc, fishAmp0, fishHz, fishLambda, fishDirZ,
-               envC1, envC2, planform_tc, phiSolid, penalAlpha);
+    // Startup ramp: gradually fade in the solid body to avoid initial shock.
+    // phiSolidEff transitions from 1.0 (fluid) to phiSolid (solid) over motionStartTime.
+    const T bodyRamp = (motionStartTime > T(0))
+        ? smoothRamp(tPhys, T(0), motionStartTime) : T(1);
+    const T phiSolidEff = T(1) - bodyRamp * (T(1) - phiSolid);
 
-    // Compute forces
-    const bool printFT = (iT % stepsWrite == 0);
-    const bool needFT  = !POSE_FIXED || printFT;
+    // --- Step 1: Compute forces from PRE-collision populations ---
+    const bool doDump  = (iT % stepsDump == 0);
+    const bool needFT  = !POSE_FIXED || doDump;
     FTVol ftv;
     if (needFT) {
       AABB ftBB = shellBoundingBox(P, Ro_max, fishLenZ, dx);
-      ftv = computeForceTorque(sLattice, converter, superGeometry, P.X, ftBB, printFT, tPhys);
+      ftv = computeForceTorque(sLattice, converter, superGeometry, P.X, ftBB, tPhys, doDump);
     }
 
-    // 6-DOF pose update
-    if (!POSE_FIXED && tPhys > POSE_UPDATE_START_TIME && ftv.vol > T(0)) {
+    // --- Step 2: 6-DOF pose update (Velocity-Verlet) ---
+    if (!POSE_FIXED && tPhys > POSE_UPDATE_START_TIME && fishVol > T(0)) {
       updatePose6DOF(P, ftv, tPhys, dt_phys, dx,
                      a_prev_trans, al_prev_rot,
-                     mofi_xx, mofi_yy, mofi_zz, Ravg2);
+                     mofi_xx, mofi_yy, mofi_zz, Ravg2,
+                     fishVol);
     } else {
       P.U     = {T(0),T(0),T(0)};
       P.omega = {T(0),T(0),T(0)};
@@ -247,13 +269,23 @@ int main(int argc, char* argv[])
       al_prev_rot  = {T(0),T(0),T(0)};
     }
 
-    // Output
+    // --- Step 3: Paint porosity and skeleton velocity ---
+    paintShell(sLattice, converter, superGeometry, P, tPhys,
+               fishLenZ, naca_tc, fishAmp0, fishHz, fishLambda, fishDirZ,
+               envC1, envC2, planform_tc, phiSolidEff, Ro_max);
+
+    // --- Step 4: Output ---
+    // VTK + console output (at stepsWrite frequency)
     writeOutput(sLattice, converter, (int)iT, timer, P, superGeometry, ftv);
-    if (iT % stepsWrite == 0) {
-      writeForceTorqueCSV(ftv, tPhys);
-      writePoseCSV(P, tPhys);
+
+    // Data dump: force, torque, pose, flow stats (at 10× VTK frequency)
+    if (doDump) {
+      const T maxCFL = sLattice.getStatistics().getMaxU();
+      const T avgRho = sLattice.getStatistics().getAverageRho();
+      writeDumpTxt(ftv, P, tPhys, maxCFL, avgRho);
     }
 
+    // --- Step 5: Collision and streaming (PSM acts here) ---
     sLattice.collideAndStream();
 
     // Instability detection
@@ -266,7 +298,7 @@ int main(int argc, char* argv[])
                     << " (t=" << converter.getPhysTime(iT) << " s):"
                     << " maxU=" << maxU << ", avgRho=" << avgR << "\n"
                     << "  Try: increase nu (--nu), lower freq (--freq),"
-                    << " or increase Smagorinsky (--smago=0.25)\n";
+                    << " or use a finer preset (BALANCED/ACCURATE)\n";
         }
         break;
       }

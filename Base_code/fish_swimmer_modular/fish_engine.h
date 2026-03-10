@@ -1,9 +1,10 @@
 /*
  * fish_engine.h — Force/torque extraction and 6-DOF integrator.
  *
- * Velocity-Verlet integration with added mass, quaternion rotation (RK4).
+ * Force: Wen (2014) momentum exchange at the solid-fluid interface.
+ * Pose:  Velocity-Verlet integration with added mass, quaternion rotation (RK4).
  *
- * Requires: fish_geometry.h (Pose, AABB, aabbToBlockRange, add3, scale3, etc.)
+ * Requires: fish_geometry.h (Pose, AABB, aabbToBlockRange, scale3, etc.)
  */
 #pragma once
 
@@ -44,17 +45,36 @@ struct Sym3x3Inv {
 };
 
 // ============================================================================
-// Force/torque extraction from porous fields
+// Force/torque extraction using Wen (2014) momentum exchange method.
+//
+// Adapted from OpenLB's momentumExchangeAtSurfaceLocation
+// (src/particles/resolved/momentumExchangeForce.h).
+//
+// For each cell with nonzero solid fraction, we loop over lattice directions
+// (iPop = 1..Q-1).  For each direction, the neighbor cell is checked:
+//   - if NOT both cells are deep interior (sf ≈ 1), compute momentum exchange
+//   - f1 = f[neighbor][iPop]            (population arriving from neighbor)
+//   - f2 = f[inner][opposite(iPop)]     (population leaving toward neighbor)
+//   - Wen formula (3D): F_d -= physForce( f1*(c_d - pVel_d) + f2*(c_d + pVel_d) )
+//
+// This captures both pressure and viscous contributions at the solid-fluid
+// interface, unlike the PSM volume method which only measures the penalty
+// force from the collision blending.
 // ============================================================================
 static FTVol computeForceTorque(
     SuperLattice<T,DESCRIPTOR>& sL, UnitConverter<T,DESCRIPTOR> const& conv,
     SuperGeometry<T,3>& sg, const std::array<T,3>& Xref,
-    const AABB& bb, bool doPrint, T physTime)
+    const AABB& bb, T physTime,
+    bool collectDiag = true)
 {
-  const T dx = conv.getPhysDeltaX(), dt = conv.getPhysDeltaT();
-  const T rhoP = conv.getPhysDensity();
-  const T a2f  = rhoP * (dx / (dt*dt));   // lattice accel → phys force density
-  const T dV   = dx*dx*dx;
+  const T dx  = conv.getPhysDeltaX();
+  const T f2p = conv.getConversionFactorForce();  // lattice force → physical [N]
+  const T dV  = collectDiag ? dx*dx*dx : T(0);    // only needed for diagnostics
+
+  // Threshold: cells with sf above this are considered part of the solid body
+  constexpr T sfThreshSolid = T(1e-5);
+  // Both-interior threshold: skip population pair if BOTH cells are deep interior
+  constexpr T sfDeepInterior = T(1) - T(1e-3);
 
   Vector<T,3> Ff{0,0,0}, Tf{0,0,0}, sU{0,0,0}, sUs{0,0,0};
   T Vs = 0;
@@ -65,6 +85,7 @@ static FTVol computeForceTorque(
     if (!aabbToBlockRange(sg, iC, bb, ixL,ixH,iyL,iyH,izL,izH)) continue;
     auto& blk = sL.getBlock(iC);
     auto& bg  = sg.getBlockGeometry(iC);
+    const int bnx = blk.getNx(), bny = blk.getNy(), bnz = blk.getNz();
     Vector<T,3> orig;  bg.getPhysR(orig, {0,0,0});
     const T ox = orig[0], oy = orig[1], oz = orig[2];
 
@@ -73,24 +94,55 @@ static FTVol computeForceTorque(
     for (int iZ=izL; iZ<izH; ++iZ) {
       if (bg.getMaterial(iX,iY,iZ) != 1) continue;
       auto cell = blk.get(iX,iY,iZ);
-      const T den = cell.template getField<VELOCITY_DENOMINATOR>();
-      if (den <= T(0)) continue;
-      const T phi = cell.template getField<POROSITY>();
-      const T sf  = T(1) - phi;  if (sf <= T(1e-12)) continue;
+      const T phi_inner = cell.template getField<POROSITY>();
+      const T sf_inner  = T(1) - phi_inner;
+      if (sf_inner <= sfThreshSolid) continue;
 
-      const Vector<T,3> num = cell.template getField<VELOCITY_NUMERATOR>();
-      const Vector<T,3> uS{num[0]/den, num[1]/den, num[2]/den};
+      // Solid (particle) velocity at this cell (lattice units)
+      const Vector<T,3> uS = cell.template getField<VELOCITY_SOLID>();
 
-      // Raw fluid velocity from populations (without porous correction)
-      T rho_loc{};  T uA[3] = {0,0,0};
-      lbm<DESCRIPTOR>::computeRhoU(cell, rho_loc, uA);
+      // --- Wen momentum exchange over all population directions ---
+      T dFx = T(0), dFy = T(0), dFz = T(0);
 
-      // Force on fluid: rho * (dx/dt²) * (1-phi) * (u_s - u) * dV
-      const T dFx = a2f * sf * (uS[0]-uA[0]) * dV;
-      const T dFy = a2f * sf * (uS[1]-uA[1]) * dV;
-      const T dFz = a2f * sf * (uS[2]-uA[2]) * dV;
+      for (int iPop = 1; iPop < DESCRIPTOR::q; ++iPop) {
+        const int cx = descriptors::c<DESCRIPTOR>(iPop, 0);
+        const int cy = descriptors::c<DESCRIPTOR>(iPop, 1);
+        const int cz = descriptors::c<DESCRIPTOR>(iPop, 2);
+
+        // Neighbor cell in direction iPop
+        const int nX = iX + cx;
+        const int nY = iY + cy;
+        const int nZ = iZ + cz;
+
+        // Bounds check (overlap region should cover this, but be safe)
+        if (nX < 0 || nX >= bnx || nY < 0 || nY >= bny || nZ < 0 || nZ >= bnz) continue;
+
+        // Check neighbor solid fraction
+        auto cellN = blk.get(nX, nY, nZ);
+        const T phi_outer = cellN.template getField<POROSITY>();
+        const T sf_outer  = T(1) - phi_outer;
+
+        // Skip if both cells are deep interior (no interface here)
+        if (sf_inner > sfDeepInterior && sf_outer > sfDeepInterior) continue;
+
+        // Wen (2014) momentum exchange for 3D:
+        //   F_d -= f1*(c_d - pVel_d) + f2*(c_d + pVel_d)
+        // where f1 = population at neighbor pointing toward inner
+        //       f2 = population at inner pointing toward neighbor
+        const int iPopOpp = descriptors::opposite<DESCRIPTOR>(iPop);
+        const T f1 = cellN[iPop];        // arriving from neighbor
+        const T f2 = cell[iPopOpp];      // leaving inner toward neighbor
+
+        dFx -= f1 * (T(cx) - uS[0]) + f2 * (T(cx) + uS[0]);
+        dFy -= f1 * (T(cy) - uS[1]) + f2 * (T(cy) + uS[1]);
+        dFz -= f1 * (T(cz) - uS[2]) + f2 * (T(cz) + uS[2]);
+      }
+
+      // Convert to physical force and accumulate
+      dFx *= f2p;  dFy *= f2p;  dFz *= f2p;
       Ff[0] += dFx;  Ff[1] += dFy;  Ff[2] += dFz;
 
+      // Torque about body center
       const T rx = ox + iX*dx - Xref[0];
       const T ry = oy + iY*dx - Xref[1];
       const T rz = oz + iZ*dx - Xref[2];
@@ -98,25 +150,34 @@ static FTVol computeForceTorque(
       Tf[1] += rz*dFx - rx*dFz;
       Tf[2] += rx*dFy - ry*dFx;
 
-      sU[0]  += uA[0]*sf*dV;  sU[1]  += uA[1]*sf*dV;  sU[2]  += uA[2]*sf*dV;
-      sUs[0] += uS[0]*sf*dV;  sUs[1] += uS[1]*sf*dV;  sUs[2] += uS[2]*sf*dV;
-      Vs += sf * dV;
+      // Diagnostic accumulators (only when needed — computeRhoU is expensive)
+      if (collectDiag) {
+        T rho_loc{};  T u_f[DESCRIPTOR::d] = {};
+        lbm<DESCRIPTOR>::computeRhoU(cell, rho_loc, u_f);
+        sU[0]  += u_f[0]*sf_inner*dV;  sU[1]  += u_f[1]*sf_inner*dV;  sU[2]  += u_f[2]*sf_inner*dV;
+        sUs[0] += uS[0]*sf_inner*dV;   sUs[1] += uS[1]*sf_inner*dV;   sUs[2] += uS[2]*sf_inner*dV;
+        Vs += sf_inner * dV;
+      }
     }
   }
 
-  // MPI reduction
+  // MPI reduction — force/torque always, diagnostics only when requested
   for (int d = 0; d < 3; ++d) {
     singleton::mpi().reduceAndBcast(Ff[d],  MPI_SUM);
     singleton::mpi().reduceAndBcast(Tf[d],  MPI_SUM);
-    singleton::mpi().reduceAndBcast(sU[d],  MPI_SUM);
-    singleton::mpi().reduceAndBcast(sUs[d], MPI_SUM);
   }
-  singleton::mpi().reduceAndBcast(Vs, MPI_SUM);
+  if (collectDiag) {
+    for (int d = 0; d < 3; ++d) {
+      singleton::mpi().reduceAndBcast(sU[d],  MPI_SUM);
+      singleton::mpi().reduceAndBcast(sUs[d], MPI_SUM);
+    }
+    singleton::mpi().reduceAndBcast(Vs, MPI_SUM);
+  }
 
-  // Force on body = −(force on fluid)
+  // Wen method already gives force ON the body (the -= sign handles Newton's 3rd law)
   FTVol res;
-  res.F      = {-Ff[0], -Ff[1], -Ff[2]};
-  res.Torque = {-Tf[0], -Tf[1], -Tf[2]};
+  res.F      = {Ff[0], Ff[1], Ff[2]};
+  res.Torque = {Tf[0], Tf[1], Tf[2]};
   res.vol = Vs;
   res.m   = bodyDensity * Vs;
 
@@ -141,7 +202,16 @@ static FTVol computeForceTorque(
 }
 
 // ============================================================================
-// 6-DOF pose update (velocity-Verlet, quaternion rotation via RK4)
+// 6-DOF pose update (Velocity-Verlet, quaternion rotation via RK4)
+//
+// Follows OpenLB's standard Velocity-Verlet integration
+// (see src/particles/functions/particleMotionFunctions.h):
+//   X(n+1) = X(n) + U(n)*dt + 0.5*a(n)*dt²
+//   U(n+1) = U(n) + 0.5*(a(n) + a(n+1))*dt
+//
+// No separate force ramp here — the skeleton velocity in paintShell is
+// already ramped, so the PSM momentum exchange naturally produces a ramped
+// force.  Mass and MOI use constant geometric values (not PSM volume).
 // ============================================================================
 static void updatePose6DOF(
     Pose& P,
@@ -149,25 +219,32 @@ static void updatePose6DOF(
     T tPhys, T dt_phys, T dx,
     std::array<T,3>& a_prev_trans,
     std::array<T,3>& al_prev_rot,
-    T mofi_xx, T mofi_yy, T mofi_zz, T Ravg2)
+    T mofi_xx, T mofi_yy, T mofi_zz, T Ravg2,
+    T geoVol)
 {
-  const T sRamp = smoothRamp(tPhys, motionStartTime, rampDuration);
-
   // --- Translational ---
-  const T m_body     = bodyDensity * ftv.vol;
-  const T m_fluid    = physDensity * ftv.vol;
+  // Use constant geometric mass (not PSM volume which varies with ramp)
+  const T m_body     = bodyDensity * geoVol;
+  const T m_fluid    = physDensity * geoVol;
   const T m_eff_xy   = m_body + addedMassCoefTransverse * m_fluid;
   const T m_eff_z    = m_body + addedMassCoefAxial      * m_fluid;
 
-  std::array<T,3> F_ramp = {sRamp*ftv.F[0], sRamp*ftv.F[1], sRamp*ftv.F[2]};
-
+  // No sRamp on force — deformation velocity is already ramped in paintShell
   std::array<T,3> a_curr = {
-    m_eff_xy > T(0) ? F_ramp[0]/m_eff_xy : T(0),
-    m_eff_xy > T(0) ? F_ramp[1]/m_eff_xy : T(0),
-    m_eff_z  > T(0) ? F_ramp[2]/m_eff_z  : T(0)
+    m_eff_xy > T(0) ? ftv.F[0]/m_eff_xy : T(0),
+    m_eff_xy > T(0) ? ftv.F[1]/m_eff_xy : T(0),
+    m_eff_z  > T(0) ? ftv.F[2]/m_eff_z  : T(0)
   };
 
-  // Verlet velocity update: U += 0.5*(a_prev + a_curr)*dt
+  // Velocity-Verlet position: X(n+1) = X(n) + U(n)*dt + 0.5*a(n)*dt²
+  const T halfDtSq = T(0.5) * dt_phys * dt_phys;
+  P.X = {
+    P.X[0] + P.U[0]*dt_phys + a_prev_trans[0]*halfDtSq,
+    P.X[1] + P.U[1]*dt_phys + a_prev_trans[1]*halfDtSq,
+    P.X[2] + P.U[2]*dt_phys + a_prev_trans[2]*halfDtSq
+  };
+
+  // Velocity-Verlet velocity: U(n+1) = U(n) + 0.5*(a(n) + a(n+1))*dt
   P.U = {
     P.U[0] + T(0.5)*(a_prev_trans[0]+a_curr[0])*dt_phys,
     P.U[1] + T(0.5)*(a_prev_trans[1]+a_curr[1])*dt_phys,
@@ -182,32 +259,30 @@ static void updatePose6DOF(
     P.U = scale3(P.U, fc);
   }
 
-  // Position update: dX = U*dt
-  std::array<T,3> dX = { P.U[0]*dt_phys, P.U[1]*dt_phys, P.U[2]*dt_phys };
-  P.X = add3(P.X, dX);
-
   a_prev_trans = a_curr;
 
   // --- Rotational ---
+  // Use constant geometric volume for added-mass inertia
   Vector<T,3> mofi_p{mofi_xx, mofi_yy, mofi_zz};
   Matrix<T,3,3> I_w = util::rotateMofi(mofi_p, P.rotMat);
-  I_w[0][0] += addedMassCoefRotTransverse * physDensity * ftv.vol * Ravg2;
-  I_w[1][1] += addedMassCoefRotTransverse * physDensity * ftv.vol * Ravg2;
-  I_w[2][2] += addedMassCoefRotAxial      * physDensity * ftv.vol * Ravg2;
+  I_w[0][0] += addedMassCoefRotTransverse * physDensity * geoVol * Ravg2;
+  I_w[1][1] += addedMassCoefRotTransverse * physDensity * geoVol * Ravg2;
+  I_w[2][2] += addedMassCoefRotAxial      * physDensity * geoVol * Ravg2;
 
   Sym3x3Inv Iinv(I_w);
-  std::array<T,3> T_ramp = {sRamp*ftv.Torque[0], sRamp*ftv.Torque[1], sRamp*ftv.Torque[2]};
-  auto al_curr = Iinv.solve(T_ramp);
+  // No sRamp on torque — already naturally ramped via skeleton velocity
+  auto al_curr = Iinv.solve(ftv.Torque);
 
-  // Verlet angular velocity update
-  for (int d = 0; d < 3; ++d)
-    P.omega[d] += T(0.5)*(al_prev_rot[d]+al_curr[d])*dt_phys;
-
-  // Quaternion integration (RK4)
+  // Quaternion integration (RK4) — advance orientation with omega(n)
+  // (position-level update, before velocity update, mirroring translational VV)
   Vector<T,3> omega_vec{P.omega[0], P.omega[1], P.omega[2]};
   eler::quaternionRotateRungeKutta(P.quat, dt_phys, omega_vec);
   eler::qnormalize(P.quat);
   updatePoseRotation(P);
+
+  // Verlet angular velocity update — omega(n+1) = omega(n) + 0.5*(al(n)+al(n+1))*dt
+  for (int d = 0; d < 3; ++d)
+    P.omega[d] += T(0.5)*(al_prev_rot[d]+al_curr[d])*dt_phys;
 
   al_prev_rot = al_curr;
 }

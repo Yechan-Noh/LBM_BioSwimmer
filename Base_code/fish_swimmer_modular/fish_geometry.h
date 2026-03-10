@@ -34,13 +34,9 @@ inline void updatePoseRotation(Pose& P) {
 // ============================================================================
 // Array helpers
 // ============================================================================
-inline std::array<T,3> add3(const std::array<T,3>& a, const std::array<T,3>& b) {
-  return {a[0]+b[0], a[1]+b[1], a[2]+b[2]};
-}
 inline std::array<T,3> scale3(const std::array<T,3>& a, T s) {
   return {a[0]*s, a[1]*s, a[2]*s};
 }
-inline std::array<T,3> scale3(T s, const std::array<T,3>& a) { return scale3(a,s); }
 
 // ============================================================================
 // Smooth ramp & step functions
@@ -164,17 +160,15 @@ static void resetPorousBB(SuperLattice<T,DESCRIPTOR>& sL,
       if (bg.getMaterial(iX,iY,iZ) != 1) continue;
       auto c = blk.get(iX,iY,iZ);
       c.template setField<POROSITY>(T(1));
-      c.template setField<VELOCITY_DENOMINATOR>(T(0));
-      c.template setField<VELOCITY_NUMERATOR>(Vector<T,3>{T(0),T(0),T(0)});
+      c.template setField<VELOCITY_SOLID>(Vector<T,3>{T(0),T(0),T(0)});
     }
   }
 }
 
 /// Reset porous fields on the entire fluid domain (first time step).
 static void resetPorousFull(SuperLattice<T,DESCRIPTOR>& sL, SuperGeometry<T,3>& sg) {
-  AnalyticalConst3D<T,T> one(1.), zero(0.);
+  AnalyticalConst3D<T,T> one(1.);
   sL.defineField<POROSITY>(sg, 1, one);
-  sL.defineField<VELOCITY_DENOMINATOR>(sg, 1, zero);
   auto& lb = sL.getLoadBalancer();
   for (int iC = 0; iC < lb.size(); ++iC) {
     auto& blk = sL.getBlock(iC);
@@ -184,7 +178,7 @@ static void resetPorousFull(SuperLattice<T,DESCRIPTOR>& sL, SuperGeometry<T,3>& 
     for (int iY=0; iY<ny; ++iY)
     for (int iZ=0; iZ<nz; ++iZ) {
       if (bg.getMaterial(iX,iY,iZ) != 1) continue;
-      blk.get(iX,iY,iZ).template setField<VELOCITY_NUMERATOR>(Vector<T,3>{T(0),T(0),T(0)});
+      blk.get(iX,iY,iZ).template setField<VELOCITY_SOLID>(Vector<T,3>{T(0),T(0),T(0)});
     }
   }
 }
@@ -203,22 +197,12 @@ static void paintShell(
     T lenZ, T tc, T A0, T fHz, T lam, int dir,
     T c1, T c2,
     T ptc,
-    T phiS, T alpha)
+    T phiS,
+    T Ro_max)
 {
   const T dx = conv.getPhysDeltaX();
   const T deltaZ = T(2)*dx, deltaR = T(2)*dx;
   const T zL = -lenZ * T(0.5), zR = +lenZ * T(0.5);
-
-  // Maximum lateral extent (for bounding box)
-  const T maxNacaHalf    = nacaHalfThickness(T(0.3), lenZ, tc);
-  const T maxPlanfHalf   = planformHalfWidth(T(0.3), lenZ, ptc);
-  const T maxCrossExtent = std::max(maxNacaHalf, maxPlanfHalf);
-  T Amax = T(0);
-  for (int i = 0; i <= 100; ++i) {
-    T xi = T(i) / T(100);
-    Amax = std::max(Amax, std::abs(FishKinematics::ampEnvelope(xi, c1, c2)));
-  }
-  const T Ro_max = maxCrossExtent + Amax * A0;
 
   // Reset porous fields in the union of previous and current bounding boxes
   AABB curBB = shellBoundingBox(P, Ro_max, lenZ, dx);
@@ -249,20 +233,30 @@ static void paintShell(
     Vector<T,3> orig;  bg.getPhysR(orig, {0,0,0});
     const T ox = orig[0], oy = orig[1], oz = orig[2];
 
-    for (int iX = ixL; iX < ixH; ++iX)
-    for (int iY = iyL; iY < iyH; ++iY)
+    for (int iX = ixL; iX < ixH; ++iX) {
+      // Hoist X-dependent terms out of Y/Z loops
+      const T dwx = ox + iX*dx - P.X[0];
+      const T bx_part_0 = iR[0]*dwx;  // partial body-frame contributions
+      const T by_part_0 = iR[3]*dwx;
+      const T bz_part_0 = iR[6]*dwx;
+
+    for (int iY = iyL; iY < iyH; ++iY) {
+      // Hoist X+Y-dependent terms out of Z loop
+      const T dwy = oy + iY*dx - P.X[1];
+      const T bx_part_01 = bx_part_0 + iR[1]*dwy;
+      const T by_part_01 = by_part_0 + iR[4]*dwy;
+      const T bz_part_01 = bz_part_0 + iR[7]*dwy;
+
     for (int iZ = izL; iZ < izH; ++iZ) {
       if (bg.getMaterial(iX,iY,iZ) != 1) continue;
 
       // World-frame displacement from body center
-      const T dwx = ox + iX*dx - P.X[0];
-      const T dwy = oy + iY*dx - P.X[1];
       const T dwz = oz + iZ*dx - P.X[2];
 
-      // Transform to body frame
-      const T bx = iR[0]*dwx + iR[1]*dwy + iR[2]*dwz;
-      const T by = iR[3]*dwx + iR[4]*dwy + iR[5]*dwz;
-      const T bz = iR[6]*dwx + iR[7]*dwy + iR[8]*dwz;
+      // Transform to body frame (complete partial sums)
+      const T bx = bx_part_01 + iR[2]*dwz;
+      const T by = by_part_01 + iR[5]*dwz;
+      const T bz = bz_part_01 + iR[8]*dwz;
 
       const T z_from_nose = bz + T(0.5)*lenZ;
       const T xi = z_from_nose / lenZ;
@@ -291,22 +285,15 @@ static void paintShell(
       const T wBody = wOut * wZ;
 
       const T phi       = (T(1) - wBody) + wBody * phiS;
-      const T solidFrac = std::max<T>(T(0), T(1) - phi);
-
-      // Deformation velocity in body frame
-      const T dRdt = T(0);
-      T nxb = T(0), nyb = T(0);
-      if (r > T(1e-12)) { nxb = bx_scaled/r; nyb = dy_from_cl/r; }
-
+      // Deformation velocity in body frame (dRdt = 0 → uDb_x = 0)
       const T uz_tan  = tangentialGain * (-(dydt * dydz) / (dydz*dydz + eps_reg));
-      const T uDb_x   = sRamp * (dRdt * nxb);
-      const T uDb_y   = sRamp * (dydt + dRdt * nyb);
+      const T uDb_y   = sRamp * dydt;
       const T uDb_z   = sRamp * uz_tan;
 
-      // Rotate deformation velocity to world frame
-      const T uDw_x = fR[0]*uDb_x + fR[1]*uDb_y + fR[2]*uDb_z;
-      const T uDw_y = fR[3]*uDb_x + fR[4]*uDb_y + fR[5]*uDb_z;
-      const T uDw_z = fR[6]*uDb_x + fR[7]*uDb_y + fR[8]*uDb_z;
+      // Rotate deformation velocity to world frame (uDb_x = 0 since dRdt = 0)
+      const T uDw_x = fR[1]*uDb_y + fR[2]*uDb_z;
+      const T uDw_y = fR[4]*uDb_y + fR[5]*uDb_z;
+      const T uDw_z = fR[7]*uDb_y + fR[8]*uDb_z;
 
       // Rigid-body rotation: omega × r
       const T oxr_x = P.omega[1]*dwz - P.omega[2]*dwy;
@@ -330,12 +317,12 @@ static void paintShell(
         }
       }
 
-      // Write porous fields
+      // Write PSM fields: porosity and solid velocity (lattice units)
       auto cell = blk.get(iX,iY,iZ);
       cell.template setField<POROSITY>(phi);
-      const T den = alpha * solidFrac;
-      cell.template setField<VELOCITY_DENOMINATOR>(den);
-      cell.template setField<VELOCITY_NUMERATOR>(Vector<T,3>{den*uSx, den*uSy, den*uSz});
+      cell.template setField<VELOCITY_SOLID>(Vector<T,3>{uSx, uSy, uSz});
+    }
+    }
     }
   }
   sL.getCommunicator(stage::PreCollide()).communicate();
@@ -344,27 +331,103 @@ static void paintShell(
 // ============================================================================
 // Geometry and lattice setup
 // ============================================================================
+
+// Face indicators: extents and origins for the 6 boundary faces
+static void makeFaceIndicator(int face, T dx,
+                              Vector<T,3>& ext, Vector<T,3>& org) {
+  switch (face) {
+    case 0: ext={dx, lengthY, lengthZ}; org={0., 0., 0.};            break; // X−
+    case 1: ext={dx, lengthY, lengthZ}; org={lengthX-dx, 0., 0.};    break; // X+
+    case 2: ext={lengthX, dx, lengthZ}; org={0., 0., 0.};            break; // Y−
+    case 3: ext={lengthX, dx, lengthZ}; org={0., lengthY-dx, 0.};    break; // Y+
+    case 4: ext={lengthX, lengthY, dx}; org={0., 0., 0.};            break; // Z−
+    case 5: ext={lengthX, lengthY, dx}; org={0., 0., lengthZ-dx};    break; // Z+
+  }
+}
+
+// Material number for edge/corner cells that need BounceBack
+// (Pressure and Velocity BCs require flat normals; corners/edges are ambiguous)
+static constexpr int MAT_BB_CORNER = 8;
+
 static void prepareGeometry(UnitConverter<T,DESCRIPTOR> const& converter,
                             SuperGeometry<T,3>& sg)
 {
   OstreamManager clout(std::cout, "prepareGeometry");
   const T dx = converter.getPhysDeltaX();
+
+  // Sanity check: paired faces must agree on periodicity.
+  // Axis pairs: (0,1)=X, (2,3)=Y, (4,5)=Z.
+  for (int ax = 0; ax < 3; ++ax) {
+    int fLo = 2*ax, fHi = 2*ax + 1;
+    bool pLo = (bcFace[fLo] == BC::PERIODIC);
+    bool pHi = (bcFace[fHi] == BC::PERIODIC);
+    if (pLo != pHi) {
+      if (singleton::mpi().isMainProcessor())
+        std::cerr << "[ERROR] Axis " << ax
+                  << ": bcFace[" << fLo << "]=" << (pLo ? "PERIODIC" : "non-PERIODIC")
+                  << " but bcFace[" << fHi << "]=" << (pHi ? "PERIODIC" : "non-PERIODIC")
+                  << ". Both faces of an axis must match. Forcing both to PERIODIC.\n";
+      bcFace[fLo] = BC::PERIODIC;
+      bcFace[fHi] = BC::PERIODIC;
+    }
+  }
+
   sg.rename(0, 1);
 
-  // Bounce-back walls on X and Y faces
-  IndicatorCuboid3D<T> wX0({dx, lengthY, lengthZ}, {0., 0., 0.});
-  IndicatorCuboid3D<T> wXL({dx, lengthY, lengthZ}, {lengthX-dx, 0., 0.});
-  IndicatorCuboid3D<T> wY0({lengthX, dx, lengthZ}, {0., 0., 0.});
-  IndicatorCuboid3D<T> wYL({lengthX, dx, lengthZ}, {0., lengthY-dx, 0.});
-  sg.rename(1, 2, wX0);  sg.rename(1, 2, wXL);
-  sg.rename(1, 2, wY0);  sg.rename(1, 2, wYL);
+  // Step 1: Assign material 2..7 to each non-periodic face
+  // Build face indicators so we can reuse them for overlap detection
+  std::vector<int> activeFaces;
+  for (int f = 0; f < 6; ++f) {
+    if (bcFace[f] == BC::PERIODIC) continue;
+    Vector<T,3> ext, org;
+    makeFaceIndicator(f, dx, ext, org);
+    IndicatorCuboid3D<T> faceInd(ext, org);
+    sg.rename(1, f + 2, faceInd);
+    activeFaces.push_back(f);
+  }
 
-  // Inlet/outlet on Z faces (if not periodic)
-  if (!PERIODIC_Z) {
-    IndicatorCuboid3D<T> inlet ({lengthX, lengthY, dx}, {0., 0., 0.});
-    IndicatorCuboid3D<T> outlet({lengthX, lengthY, dx}, {0., 0., lengthZ-dx});
-    sg.rename(1, 3, inlet);
-    sg.rename(1, 4, outlet);
+  // Step 2: Detect edge/corner cells and reassign to BounceBack material.
+  // A cell is at an edge/corner if it belongs to the intersection region of
+  // two or more non-periodic face indicators.  These cells have ambiguous
+  // discrete normals and cause LocalPressure / LocalVelocity to fail.
+  // BounceBack needs no normal and works everywhere.
+  //
+  // We only need this for faces that use Pressure or Velocity BCs.
+  // Wall (BounceBack) faces already handle corners natively.
+  bool hasNormalSensitiveBC = false;
+  for (int f : activeFaces) {
+    if (bcFace[f] == BC::PRESSURE || bcFace[f] == BC::VELOCITY) {
+      hasNormalSensitiveBC = true;
+      break;
+    }
+  }
+
+  if (hasNormalSensitiveBC && activeFaces.size() >= 2) {
+    // For each pair of active non-periodic faces, rename the intersection
+    // region to MAT_BB_CORNER.  The intersection of two 1-cell-thick slabs
+    // is the edge (or corner if three meet).
+    for (size_t i = 0; i < activeFaces.size(); ++i) {
+      for (size_t j = i + 1; j < activeFaces.size(); ++j) {
+        int fi = activeFaces[i], fj = activeFaces[j];
+        // Build intersection indicator (the overlap of two face slabs)
+        Vector<T,3> extI, orgI, extJ, orgJ;
+        makeFaceIndicator(fi, dx, extI, orgI);
+        makeFaceIndicator(fj, dx, extJ, orgJ);
+        // Intersection bounds
+        Vector<T,3> lo, hi;
+        for (int d = 0; d < 3; ++d) {
+          lo[d] = std::max(orgI[d], orgJ[d]);
+          hi[d] = std::min(orgI[d] + extI[d], orgJ[d] + extJ[d]);
+        }
+        if (lo[0] < hi[0] && lo[1] < hi[1] && lo[2] < hi[2]) {
+          Vector<T,3> isectExt = hi - lo;
+          IndicatorCuboid3D<T> isect(isectExt, lo);
+          // Rename from whichever face material ended up there
+          sg.rename(fi + 2, MAT_BB_CORNER, isect);
+          sg.rename(fj + 2, MAT_BB_CORNER, isect);
+        }
+      }
+    }
   }
 
   sg.clean();  sg.innerClean();  sg.checkForErrors();
@@ -377,17 +440,47 @@ static void prepareLattice(SuperLattice<T,DESCRIPTOR>& sL,
                            SuperGeometry<T,3>& sg)
 {
   OstreamManager clout(std::cout, "prepareLattice");
-  sL.defineDynamics<SmagPorousParticleBGKdynamics>(sg, 1);
-  boundary::set<boundary::BounceBack>(sL, sg, 2);
-  if (!PERIODIC_Z) {
-    boundary::set<boundary::LocalPressure>(sL, sg, 3);
-    boundary::set<boundary::LocalPressure>(sL, sg, 4);
+  sL.defineDynamics<SmagPSMBGKdynamics>(sg, 1);
+
+  // Per-face boundary dynamics
+  for (int f = 0; f < 6; ++f) {
+    int mat = f + 2;
+    switch (bcFace[f]) {
+      case BC::WALL:
+        boundary::set<boundary::BounceBack>(sL, sg, mat);
+        break;
+      case BC::PRESSURE:
+        boundary::set<boundary::LocalPressure>(sL, sg, mat);
+        break;
+      case BC::VELOCITY:
+        boundary::set<boundary::LocalVelocity>(sL, sg, mat);
+        break;
+      case BC::PERIODIC:
+        break;  // handled by setPeriodicity
+    }
   }
+
+  // Edge/corner cells: BounceBack (no discrete normal needed)
+  // Only set if corner cells were actually created in prepareGeometry
+  {
+    bool hasNormalSensitive = false;
+    int  nActive = 0;
+    for (int f = 0; f < 6; ++f) {
+      if (bcFace[f] != BC::PERIODIC) {
+        ++nActive;
+        if (bcFace[f] == BC::PRESSURE || bcFace[f] == BC::VELOCITY)
+          hasNormalSensitive = true;
+      }
+    }
+    if (hasNormalSensitive && nActive >= 2)
+      boundary::set<boundary::BounceBack>(sL, sg, MAT_BB_CORNER);
+  }
+
   sL.setParameter<descriptors::OMEGA>(conv.getLatticeRelaxationFrequency());
   sL.setParameter<collision::LES::SMAGORINSKY>(smagoConst);
 
   auto& comm = sL.getCommunicator(stage::PreCollide());
-  comm.requestFields<POROSITY, VELOCITY_NUMERATOR, VELOCITY_DENOMINATOR>();
+  comm.requestFields<POROSITY, VELOCITY_SOLID>();
   comm.requestOverlap(sL.getOverlap());
   comm.exchangeRequests();
   clout << "OK\n";
@@ -398,15 +491,53 @@ static void setBoundaryValues(SuperLattice<T,DESCRIPTOR>& sL,
 {
   AnalyticalConst3D<T,T> one(1.), rho0(1.0), ux(0.), uy(0.), uz(0.);
   AnalyticalComposed3D<T,T> u0(ux, uy, uz);
-  auto all = PERIODIC_Z ? sg.getMaterialIndicator({0,1,2})
-                         : sg.getMaterialIndicator({0,1,2,3,4});
+
+  // Collect all active material numbers
+  std::vector<int> allMats = {0, 1};
+  bool hasCornerMat = false;
+  for (int f = 0; f < 6; ++f) {
+    if (bcFace[f] != BC::PERIODIC) {
+      allMats.push_back(f + 2);
+      if (bcFace[f] == BC::PRESSURE || bcFace[f] == BC::VELOCITY)
+        hasCornerMat = true;
+    }
+  }
+  if (hasCornerMat) allMats.push_back(MAT_BB_CORNER);
+
+  auto all = sg.getMaterialIndicator(std::move(allMats));
   sL.defineField<POROSITY>(all, one);
   sL.defineRhoU(sg, 1, rho0, u0);
   sL.iniEquilibrium(sg, 1, rho0, u0);
-  if (!PERIODIC_Z) {
-    sL.defineRho(sg, 3, rho0);  sL.iniEquilibrium(sg, 3, rho0, u0);
-    sL.defineRho(sg, 4, rho0);  sL.iniEquilibrium(sg, 4, rho0, u0);
+
+  // Per-face initial/boundary values
+  for (int f = 0; f < 6; ++f) {
+    int mat = f + 2;
+    switch (bcFace[f]) {
+      case BC::PRESSURE:
+        sL.defineRho(sg, mat, rho0);
+        sL.iniEquilibrium(sg, mat, rho0, u0);
+        break;
+      case BC::VELOCITY: {
+        AnalyticalConst3D<T,T> uvx(bcVelocity[f][0]),
+                               uvy(bcVelocity[f][1]),
+                               uvz(bcVelocity[f][2]);
+        AnalyticalComposed3D<T,T> uBC(uvx, uvy, uvz);
+        sL.defineU(sg, mat, uBC);
+        sL.iniEquilibrium(sg, mat, rho0, uBC);
+        break;
+      }
+      case BC::WALL:
+        sL.iniEquilibrium(sg, mat, rho0, u0);
+        break;
+      case BC::PERIODIC:
+        break;
+    }
   }
+
+  // Edge/corner cells (BounceBack): initialize equilibrium
+  if (hasCornerMat)
+    sL.iniEquilibrium(sg, MAT_BB_CORNER, rho0, u0);
+
   sL.initialize();
 }
 
@@ -422,12 +553,17 @@ static std::array<T,3> chooseInitialCenter() {
 }
 
 static void sanityCheckPlacement(const std::array<T,3>& C, T Ro, T lenZ) {
-  if (!PERIODIC_Z) {
+  bool perioZ = (bcFace[4]==BC::PERIODIC || bcFace[5]==BC::PERIODIC);
+  bool perioX = (bcFace[0]==BC::PERIODIC || bcFace[1]==BC::PERIODIC);
+  bool perioY = (bcFace[2]==BC::PERIODIC || bcFace[3]==BC::PERIODIC);
+  if (!perioZ) {
     T zL = C[2] - 0.5*lenZ, zR = C[2] + 0.5*lenZ;
     if (zL < 0 || zR > lengthZ)
       std::cerr << "[WARN] Body z-extent [" << zL << "," << zR
                 << "] exceeds [0," << lengthZ << "].\n";
   }
-  if (C[0]-Ro < 0 || C[0]+Ro > lengthX) std::cerr << "[WARN] Approaches X walls.\n";
-  if (C[1]-Ro < 0 || C[1]+Ro > lengthY) std::cerr << "[WARN] Approaches Y walls.\n";
+  if (!perioX && (C[0]-Ro < 0 || C[0]+Ro > lengthX))
+    std::cerr << "[WARN] Approaches X boundaries.\n";
+  if (!perioY && (C[1]-Ro < 0 || C[1]+Ro > lengthY))
+    std::cerr << "[WARN] Approaches Y boundaries.\n";
 }
