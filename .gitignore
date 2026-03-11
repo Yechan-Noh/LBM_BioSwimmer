@@ -61,3 +61,6 @@ __pycache__
 .ccls-cache/
 .idea/
 build/
+
+# Simulation output directories
+tmp/

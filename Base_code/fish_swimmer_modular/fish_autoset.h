@@ -148,7 +148,7 @@ static bool runAutoSetup(int argc, char** argv,
   const T tangentialFactor = std::sqrt(T(1) + slopeMax * slopeMax);
   const T freeSwimFactor   = POSE_FIXED ? T(1.0) : T(2.0);
   const T cflSafetyFactor  = tangentialFactor * freeSwimFactor;
-  const T uLatCFLtarget    = T(0.150);  // CFL target for sizing dt (with headroom)
+  const T uLatCFLtarget    = T(0.180);  // CFL target for sizing dt (with headroom)
   const T uLatCFLlimit     = T(0.20);  // display: hard limit for OK/marginal/EXCEEDED
 
   // Body half-thickness at max section (~30% chord)
@@ -159,9 +159,9 @@ static bool runAutoSetup(int argc, char** argv,
 
   // Preset definitions: resolution + stability margin
   Preset presets[3] = {
-    { "FAST",     "Coarse grid, thin margin  (2 cells/half-thick)",  2, T(0.005) },
-    { "BALANCED", "Moderate grid and margin  (3 cells/half-thick)",  3, T(0.01)  },
-    { "ACCURATE", "Fine grid, wide margin    (5 cells/half-thick)",  5, T(0.02)  },
+    { "FAST",     "Coarse grid, thin margin  (3 cells/half-thick)",  3, T(0.005) },
+    { "BALANCED", "Moderate grid and margin  (4 cells/half-thick)",  4, T(0.01)  },
+    { "ACCURATE", "Fine grid, wide margin    (6 cells/half-thick)",  6, T(0.02)  },
   };
 
   auto fmtSci = [](T v, int prec) {
@@ -207,7 +207,7 @@ static bool runAutoSetup(int argc, char** argv,
         // nu_smago = (Cs*dx)^2 * S  =>  Cs = sqrt(nu_smago / (dx^2 * S))
         Cs_auto = std::sqrt(nu_smago_needed / (dx_p * dx_p * S_typ));
       }
-      Cs_auto = std::max(T(0.1), std::min(T(0.5), Cs_auto));
+      Cs_auto = std::max(T(0.1), std::min(T(0.15), Cs_auto));
     } else {
       Cs_auto = smagoConst;  // user override
     }

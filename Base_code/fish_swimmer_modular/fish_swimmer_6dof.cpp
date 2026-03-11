@@ -55,7 +55,7 @@ using SmagPSMBGKdynamics = dynamics::Tuple<
 //  Simulation control — numerical knobs with sensible defaults
 // ============================================================================
 
-T     maxPhysT   = 2.0;        // [s] simulation duration
+T     maxPhysT   = 3.6;        // [s] simulation duration
 T     iTwrite    = 0.01;       // [s] output interval
 
 // ============================================================================
@@ -63,7 +63,7 @@ T     iTwrite    = 0.01;       // [s] output interval
 // ============================================================================
 
 // Domain
-T lengthX = 0.05, lengthY = 0.20, lengthZ = 0.40;
+T lengthX = 0.08, lengthY = 0.12, lengthZ = 0.25;
 
 // Fluid (water at 20 °C)
 T physDensity   = 998.2;       // [kg/m³]
@@ -99,7 +99,7 @@ T phiSolid   = 1e-6;          // porosity inside solid (0 = fully solid)
 
 // Motion timing
 T motionStartTime = 0.00;     // [s]
-T rampDuration    = 0.25;     // [s]
+T rampDuration    = 0.05;     // [s]
 
 // Initial placement
 constexpr int INIT_POS_MODE = 1;  // 0 = absolute [m], 1 = domain fractions
@@ -108,7 +108,7 @@ std::array<T,3> INIT_POS_FRAC = { 0.50,  0.50,  0.75  };
 
 // Pose control (runtime: --pose-fixed=0/1)
 bool        POSE_FIXED              = false;
-constexpr T POSE_UPDATE_START_TIME  = 0.00;  // [s]
+constexpr T POSE_UPDATE_START_TIME  = 0.05;  // [s]
 
 // Boundary conditions — per-face: 0=X−, 1=X+, 2=Y−, 3=Y+, 4=Z−, 5=Z+
 enum class BC { WALL, PRESSURE, PERIODIC, VELOCITY };
@@ -248,12 +248,14 @@ int main(int argc, char* argv[])
     const T phiSolidEff = T(1) - bodyRamp * (T(1) - phiSolid);
 
     // --- Step 1: Compute forces from PRE-collision populations ---
-    const bool doDump  = (iT % stepsDump == 0);
-    const bool needFT  = !POSE_FIXED || doDump;
+    const bool doDump   = (iT % stepsDump == 0);
+    const bool doPrint  = (iT % stepsWrite == 0);
+    const bool needFT   = !POSE_FIXED || doDump || doPrint;
+    const bool needDiag = doDump || doPrint;  // collect vol/Uavg for output
     FTVol ftv;
     if (needFT) {
       AABB ftBB = shellBoundingBox(P, Ro_max, fishLenZ, dx);
-      ftv = computeForceTorque(sLattice, converter, superGeometry, P.X, ftBB, tPhys, doDump);
+      ftv = computeForceTorque(sLattice, converter, superGeometry, P.X, ftBB, tPhys, needDiag);
     }
 
     // --- Step 2: 6-DOF pose update (Velocity-Verlet) ---
